@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { beginsTurn, candidates, completedBatch, conflictIndex, minimumNet, recoverBlocks, reserve, tools } from './units.mjs';
+import { beginsTurn, boundaryFacts, candidates, completedBatch, conflictIndex, minimumNet, recoverBlocks, reserve, tools } from './units.mjs';
 import { foldReads, recallText, recoveryCost, validQuery } from './readbacks.mjs';
 
 const projections = new WeakMap();
@@ -134,8 +134,7 @@ export function prepareHistory(state, messages, ops, config, manager) {
   const sameTurn = previous && previous.session === state.sessionId && previous.turnRef === turnRef && previous.edited === edited;
   const repeated = sameTurn && messages.length === previous.source.length && manager.getLeafId() === previous.leaf;
   const history = {
-    recovery, edits, edited, window: sameTurn ? repeated ? previous.window : previous.next : 0,
-    next: sameTurn ? previous.next : 0, more: sameTurn && previous.more,
+    recovery, edits, edited,
     session: state.sessionId, source: messages.slice(), counters, orphaned, starts, ops, lastWork, lastCheck,
     protectedAt: config.turnProtection ? starts[Math.max(0, starts.length - config.turnProtection)] ?? 0 : messages.length,
     successful: index => completedBatch(state, messages, conflicts.conflicts, index, true),
@@ -190,15 +189,43 @@ export function allowNudge(state, config, urgent) {
   return candidates(state, config, history).spans.length > 0;
 }
 
-function mark(message, label, before = false) {
+function appendNote(message, note) {
   const content = message.content;
-  const stamp = text => before ? `${label}\n${text}` : `${text}\n${label}`;
-  if (typeof content === 'string') return { ...message, content: stamp(content) };
+  if (typeof content === 'string') return { ...message, content: `${content}\n${note}` };
   const parts = content.slice();
-  const i = before ? parts.findIndex(part => part.type !== 'thinking') : parts.length - 1;
-  if (parts[i]?.type === 'text') parts[i] = { ...parts[i], text: stamp(parts[i].text) };
-  else parts.splice(before && i >= 0 ? i : parts.length, 0, { type: 'text', text: label });
+  const last = parts.at(-1);
+  if (last?.type === 'text') parts[parts.length - 1] = { ...last, text: `${last.text}\n${note}` };
+  else parts.push({ type: 'text', text: note });
   return { ...message, content: parts };
+}
+
+const knownTools = new Set(['read', 'ls', 'find', 'grep', 'bash', 'edit', 'write', 'subagent', 'subagent_wait', 'tool_search', 'skill_search', 'lsp_diagnostics', 'lsp_hover', 'lsp_definition', 'lsp_references', 'lsp_symbols']);
+
+function directory(history, spans, mode) {
+  const rows = [];
+  for (const [i, span] of spans.entries()) {
+    const from = history.position(span.first);
+    const to = from + span.count;
+    const counts = new Map();
+    const add = name => counts.set(name, (counts.get(name) ?? 0) + 1);
+    for (let j = from; j < to; j++) {
+      const message = history.visible[j];
+      if (message.role === 'toolResult') continue;
+      if (message.role === 'custom') add(message.customType === 'subagent-notify' ? 'job notice' : 'summary');
+      else if (message.role === 'user') add('user');
+      else {
+        const calls = tools(message);
+        if (!calls.length) add('reply');
+        for (const call of calls) add(knownTools.has(call.name) ? call.name : 'tool');
+      }
+    }
+    const label = [...counts].map(([key, n]) => n > 1 ? `${key}×${n}` : key).join('+');
+    if (mode !== 'range' || spans[i - 1]?.last !== span.first - 1) rows.push({ labels: [], tokens: 0 });
+    const row = rows.at(-1);
+    row.labels.push(`${from + 1}${span.count > 1 ? `–${to}` : ''} ${label}`);
+    row.tokens += span.tokens;
+  }
+  return rows;
 }
 
 function owner(manager, leaf, callId, name, params) {
@@ -291,7 +318,7 @@ function selectionDigest(state, config, history, plan, length, source = history.
     const hidden = graph.byMessageIndex.get(i)?.activeBlockIds.length || (msg.role === 'toolResult' && state.prune.tools.has(msg.toolCallId));
     hash.update(JSON.stringify([msg.role, msg.role === 'custom' ? null : msg.timestamp, msg.stopReason, msg.toolName, msg.toolCallId,
       msg.isError, msg.customType, msg.source, hidden ? tools(msg).map(part => [part.name, part.id]) : msg.content,
-      hidden ? null : [msg.details?.asyncId, msg.details?.runId, Object.keys(msg.details ?? {}), history.ops.boundaryFacts?.(msg),
+      hidden ? null : [msg.details?.asyncId, msg.details?.runId, Object.keys(msg.details ?? {}), boundaryFacts(msg),
         msg.usage !== undefined && msg.role === 'toolResult', msg.structuredContent !== undefined, msg.nestedCalls !== undefined, state.subAgentResultCache.get(msg.toolCallId)]]));
   }
   return hash.digest('hex');
@@ -341,9 +368,7 @@ export function bindProjection(state, manager, result, config, enabled) {
   const triggered = last?.role === 'custom' && last.customType === 'dcp-compress-trigger';
   const probed = matchesProbe(manager, pending, last);
   if (!triggered && (state.manualMode || (!probed && !history.urgent))) return;
-  if (triggered && !history.more && !stamp) history.window = 0;
   const plan = probed ? pending.plan : candidates(state, config, history);
-  history.window = plan.start;
   const { spans } = plan;
   if (!spans.length && !probed && !triggered) return;
   const output = result.messages = history.visible.slice();
@@ -354,39 +379,43 @@ export function bindProjection(state, manager, result, config, enabled) {
     note = stale;
   } else if (spans.length) {
     history.offered = length - 1;
-    history.next = spans.at(-1).last + 1;
-    history.more = plan.more;
     if (probed) history.pending = pending;
     const tag = stamp?.leaf === history.leaf && stamp.digest === digest ? stamp.tag : randomBytes(6).toString('hex');
     history.stamp = { leaf: history.leaf, digest, tag };
-    const begin = `[DCP ${tag} begin]`;
-    const end = `[DCP ${tag} end]`;
-    const first = history.position(spans[0].first);
-    const prefix = first === 0 ? 'Starts at the first message. ' :
-      first === 1 && history.visible[0].role === 'user' ? 'Starts immediately after the first user message. ' : '';
-    let adjacent = false;
-    for (const [i, span] of spans.entries()) {
-      const from = history.position(span.first);
-      const to = from + span.count - 1;
-      const joinable = config.compress.mode === 'range' && spans[i - 1]?.last === span.first - 1;
-      if (joinable) adjacent = true;
-      else if (i || !prefix) output[from] = mark(output[from], begin, true);
-      output[to] = mark(output[to], end);
-    }
+    const rows = directory(history, spans, config.compress.mode);
     const header = `[DCP preview ${tag}, not a user request]`;
-    note = `${header} ${spanCount(spans.length)}, ~${plan.room} tokens before summaries (est.). ${prefix}Each end closes one span. ${adjacent ? 'With no new begin, the next span is adjacent: null joins it to the previous summary. ' : ''}Submit in order; "" keeps. Unmarked gaps protected. ${plan.more && !state.manualMode ? 'Use [] for the next page. ' : ''}Stop if unclear.`;
-    history.preview = { spans, digest, labels: [note, header, end, begin] };
+    const substantial = rows.filter(row => row.tokens >= plan.target);
+    const focus = substantial.length && substantial.length < rows.length ? new Set(substantial) : undefined;
+    const instructions = `Submit once: ${focus ? `${focus.size} strings for ★ rows only (others kept), or ${rows.length} for all rows` : `${rows.length} strings, one per row`} in order (summary or \"\" to keep). Gaps protected. ` +
+      (rows.length === spans.length ? 'No joins.' : `For finer control instead use ${spans.length} slots, one per | separated span; null extends a summary only within its row.`);
+    const lines = rows.map(row => `${focus?.has(row) ? '★' : '•'} ${row.labels.join(' | ')}`);
+    const title = `${header} ${spanCount(spans.length)}, ~${plan.room} tokens before summaries (est.). Visible messages (1-based, excluding system):`;
+    note = [title, ...lines, instructions].join('\n');
+    history.preview = { spans, rows, focus, digest, labels: [note, title, header, instructions, ...lines] };
   }
-  output[output.length - 1] = mark(last, note);
+  output[output.length - 1] = appendNote(last, note);
 }
 
 function selectionsFor(history, mode, preview, summaries) {
   const groups = [];
+  let invalid = 0;
   let current;
+  const focused = summaries.length === preview.focus?.size;
+  let slot = 0;
+  const slots = summaries.length === preview.spans.length ? summaries.map((value, index) => ({ value, index })) : preview.rows.flatMap(row => {
+    const index = focused && !preview.focus.has(row) ? -1 : slot++;
+    const text = summaries[index] ?? '';
+    return row.labels.map((_, i) => ({ value: i && text.trim() ? null : text, index }));
+  });
   for (const [i, span] of preview.spans.entries()) {
-    const value = summaries[i];
+    const { value, index } = slots[i];
     if (value === null) {
-      if (mode !== 'range' || !current || current.last + 1 !== span.first) return;
+      if (mode !== 'range' || !current || current.last + 1 !== span.first) {
+        if (current) groups.pop();
+        if (current || summaries[i - 1] !== null) invalid++;
+        current = undefined;
+        continue;
+      }
       current.last = span.last;
       current.visibleTokens += span.tokens;
       current.visibleCount += span.count;
@@ -396,7 +425,7 @@ function selectionsFor(history, mode, preview, summaries) {
     const summary = cleanEcho(value, preview).trim();
     current = undefined;
     if (!summary) continue;
-    current = { first: span.first, last: span.last, slot: i, summary, visibleTokens: span.tokens, visibleCount: span.count, consumed: span.consumed.slice() };
+    current = { first: span.first, last: span.last, slot: index, summary, visibleTokens: span.tokens, visibleCount: span.count, consumed: span.consumed.slice() };
     groups.push(current);
   }
   const { countTokens } = history.ops;
@@ -412,7 +441,7 @@ function selectionsFor(history, mode, preview, summaries) {
   }
   const recovery = recoveryCost(history, selected);
   const net = gross - recovery - countTokens(JSON.stringify({ summaries: argumentsCopy })) - reserve;
-  return { selected, net, recovery, small: groups.length - selected.length };
+  return { selected, net, recovery, small: groups.length - selected.length, invalid };
 }
 
 export function prepareCompression(state, config, getMessages, manager, callId, mode, params) {
@@ -432,20 +461,20 @@ export function prepareCompression(state, config, getMessages, manager, callId, 
   const { preview } = history;
   if (state.manualMode && (!preview || !summaries.length)) return { message: 'Manual mode: wait for /dcp:compress. Stop.' };
   if (!summaries.length) {
-    if (!history.more && (preview || history.pending || history.lastCheck >= 0 && history.lastWork <= history.lastCheck)) return { message: already };
-    const plan = candidates(state, config, history, history.next);
+    if (preview || history.pending || history.lastCheck >= 0 && history.lastWork <= history.lastCheck) return { message: already };
+    const plan = candidates(state, config, history);
     if (!plan.spans.length) return { message: `${plan.reason} Stop.` };
     const length = history.source.length;
     history.pending = { callId, leaf, session: history.session, plan, length, digest: selectionDigest(state, config, history, plan, length) };
-    return { message: `Preview: ${spanCount(plan.spans.length)}, ~${plan.room} tokens before summaries (est.). Stop if unmarked.` };
+    return { message: `Preview: ${spanCount(plan.spans.length)}, ~${plan.room} tokens before summaries (est.). Stop if no directory follows.` };
   }
-  if (!preview || preview.spans.length !== summaries.length) return { message: 'No matching preview. Nothing compressed. Stop.' };
-  const selection = selectionsFor(history, mode, preview, summaries);
-  if (!selection) return { message: 'Cannot join across a protected gap or kept span. Nothing compressed. Stop.' };
-  const { selected, net, recovery, small } = selection;
+  if (!preview || preview.spans.length !== summaries.length && (summaries.includes(null) ||
+      preview.rows.length !== summaries.length && preview.focus?.size !== summaries.length)) return { message: 'No matching preview. Nothing compressed. Stop.' };
+  const { selected, net, recovery, small, invalid } = selectionsFor(history, mode, preview, summaries);
+  if (invalid && !selected.length) return { message: 'Cannot join across a protected gap or kept span. Nothing compressed. Stop.' };
   const kept = summaries.filter(value => value === '').length;
-  const skipped = [kept && `${kept} kept`, small && `${small} too large`].filter(Boolean).join(', ');
-  const finish = history.more ? state.manualMode ? 'More spans available via /dcp:compress.' : 'Use [] for the next page if needed.' : 'Stop.';
+  const skipped = [kept && `${kept} kept`, small && `${small} too large`, invalid && `${invalid} invalid join group(s) kept intact`].filter(Boolean).join(', ');
+  const finish = 'Stop.';
   if (!selected.length || net <= minimumNet) return { message: `Nothing compressed: ${recovery ? 'restored reads offset saving' : skipped || 'too little net saving'}. ${finish}` };
   const single = mode === 'message';
   const ref = index => state.messageIds.byIndex.get(index);
@@ -466,7 +495,7 @@ export function prepareCompression(state, config, getMessages, manager, callId, 
     },
     net,
     receipt(result) {
-      const scope = `${selected.length} ${selected.length === 1 ? 'summary' : 'summaries'} from ${spanCount(summaries.length)}, ${result.messagesCompressed} visible messages`;
+      const scope = `${selected.length} ${selected.length === 1 ? 'summary' : 'summaries'} from ${spanCount(preview.spans.length)}, ${result.messagesCompressed} visible messages`;
       return `Compressed ${scope}; ~${net} tokens net (est.)${skipped ? `; ${skipped}` : ''}. ${finish}`;
     },
     params: { topic: 'Earlier completed work', [single ? 'targets' : 'content']: entries },

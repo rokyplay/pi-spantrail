@@ -2,7 +2,6 @@ import { recoveryCost } from './readbacks.mjs';
 
 export const reserve = 128;
 export const minimumNet = 128;
-const maxSpans = 20;
 const tiny = 96;
 
 export function tools(message) {
@@ -199,12 +198,42 @@ function safeText(message) {
     message.content.every(part => part?.type === 'text' && typeof part.text === 'string');
 }
 
-function dependencies(ops, runs, unit, message, call) {
-  const completions = ops.boundaryFacts?.(message) ?? [];
+const terminal = new Set(['completed', 'stopped', 'failed', 'cancelled', 'canceled']);
+const isNotice = message => message.role === 'custom' && message.customType === 'subagent-notify';
+
+export function boundaryFacts(message) {
+  const runs = isNotice(message) ? message.details?.runs :
+    message.role === 'toolResult' && ['subagent', 'subagent_wait'].includes(message.toolName) ? message.details?.completions : undefined;
+  if (!Array.isArray(runs)) return runs;
+  return runs.map(run => ({ runId: run?.runId, status: run?.status,
+    partial: !!(run?.resumeNotice || run?.partial || run?.outputPartial || run?.paused) || [run?.childRuns, run?.childOutputs].some(children => children !== undefined &&
+      (!Array.isArray(children) || children.some(child => !terminal.has(child?.status)))) }));
+}
+
+export function boundary(message, call, open, completed = boundaryFacts(message) ?? []) {
+  if (!Array.isArray(completed)) return false;
+  if (call?.name === 'subagent') {
+    const details = message.details;
+    if (message.isError || ['aborted', 'cancelled', 'canceled', 'failed', 'error', 'paused', 'partial'].includes(details?.status) || details?.isError || details?.interrupted || details?.partial) return false;
+    if (details?.asyncId) {
+      const run = details.mode === 'workflow' && details.runId ? details.runId : details.asyncId;
+      if (typeof run !== 'string' || !run.trim() || open.has(run)) return false;
+      open.add(run);
+    } else if (call.arguments?.async === true || (!details?.results?.length && !completed.length) ||
+        (details?.results !== undefined && (!Array.isArray(details.results) || details.results.some(result => result?.exitCode !== 0)))) return false;
+  } else if (call?.name !== 'subagent_wait' && !isNotice(message)) return portableBoundary(message, call);
+  else if (!completed.length) return false;
+  for (const run of completed) {
+    if (!terminal.has(run.status) || run.partial || !open.delete(run.runId)) return false;
+  }
+  return true;
+}
+
+function dependencies(runs, unit, message, call) {
+  const completions = boundaryFacts(message) ?? [];
   if (!Array.isArray(completions)) return false;
   const open = new Set(completions.map(run => run?.runId));
-  const boundary = ops.boundary ?? portableBoundary;
-  const valid = boundary(message, call, open, portableBoundary);
+  const valid = boundary(message, call, open, completions);
   let paired = valid;
   for (const run of completions) {
     const id = run?.runId;
@@ -215,12 +244,13 @@ function dependencies(ops, runs, unit, message, call) {
     }
     const prior = runs.get(id);
     prior.ends.push(unit);
-    if (!valid || run.status !== 'completed') prior.start.safe = false;
+    if (!valid) prior.start.safe = false;
   }
   if (!valid) return false;
   for (const id of open) {
     if (runs.has(id)) {
       runs.get(id).start.safe = false;
+      runs.get(id).duplicate = true;
       paired = false;
     } else runs.set(id, { start: unit, ends: [] });
   }
@@ -229,14 +259,36 @@ function dependencies(ops, runs, unit, message, call) {
 
 function connect(runs) {
   const edges = [];
-  for (const { start, ends } of runs.values()) {
-    if (ends.length === 1 && ends[0].index === start.index + 1) edges.push([start, ends[0]]);
-    else for (const unit of [start, ...ends]) unit.safe = false;
+  for (const { start, ends, duplicate } of runs.values()) {
+    if (duplicate || ends.length !== 1 || ends[0].first <= start.last) {
+      for (const unit of [start, ...ends]) unit.safe = false;
+    } else if (!start.archived && !ends[0].archived && ends[0].index === start.index + 1) {
+      edges.push([start, ends[0]]);
+    }
   }
   for (const [start, end] of edges) if (!start.safe) end.safe = false;
   for (const [start, end] of edges.reverse()) {
     if (!end.safe) start.safe = false;
     else if (start.safe) start.through = end.index;
+  }
+}
+
+function archivedEndpoints(state, history, block, runs) {
+  for (const i of block.effectiveMessageIndices) {
+    const message = history.source[i];
+    if (!isNotice(message) && !(message.role === 'toolResult' && ['subagent', 'subagent_wait'].includes(message.toolName))) continue;
+    const details = history.ops.peek(message, 'details');
+    if (history.edited.has(i) || !details) continue;
+    const field = isNotice(message) ? 'runs' : 'completions';
+    if (Object.hasOwn(details, field) && !history.ops.peek(details, field)) continue;
+    let part;
+    if (message.role === 'toolResult') {
+      const pair = paired(state, history.source, message.toolCallId, history.conflicts);
+      if (!pair || pair.resultIndex !== i || message.isError || history.edited.has(pair.assistantIndex)) continue;
+      part = tools(history.source[pair.assistantIndex]).find(call => call.id === message.toolCallId);
+      if (!part || !history.ops.peek(part, 'arguments')) continue;
+    }
+    dependencies(runs, { first: i, last: i, archived: true }, message, part);
   }
 }
 
@@ -257,6 +309,7 @@ function safeUnits(state, config, history) {
     if (block?.active) {
       unit.last = block.endIndex;
       unit.block = block.blockId;
+      if (!history.recovery.readOnly.has(unit.block)) archivedEndpoints(state, history, block, runs);
       unit.safe = !history.recovery.readOnly.has(unit.block) && unit.last < protectedAt && (!single || i === unit.last) && !/\n---\n\[(?:Protected |Sub-Agent Results:)/u.test(block.summary) &&
         !block.effectiveMessageIndices.some(j => graph.byMessageIndex.get(j).blockIds.some(id => graph.blocksById.get(id).deactivatedByUser) ||
           (source[j].role === 'user' && (config.compress.protectUserMessages || config.compress.protectTags)) ||
@@ -272,7 +325,7 @@ function safeUnits(state, config, history) {
       continue;
     }
     if (message.role === 'custom') {
-      unit.safe = safeText(message) && dependencies(ops, runs, unit, message);
+      unit.safe = safeText(message) && dependencies(runs, unit, message);
       continue;
     }
     if (message.role !== 'assistant' || !Array.isArray(message.content) || !['stop', 'toolUse'].includes(message.stopReason) ||
@@ -290,7 +343,7 @@ function safeUnits(state, config, history) {
       const result = source[call.resultIndex];
       if (history.edited.has(call.resultIndex) || !safeText(result) ||
           state.prune.tools.has(part.id) || state.subAgentResultCache.has(part.id) || ops.protectedCall(config, call) ||
-          !dependencies(ops, runs, unit, result, part)) unit.safe = false;
+          !dependencies(runs, unit, result, part)) unit.safe = false;
     }
     if (unit.safe) {
       unit.last += calls.length;
@@ -316,14 +369,14 @@ function join(a, b) {
   a.consumed.push(...b.consumed);
 }
 
-export function candidates(state, config, history, start = history.window) {
+export function candidates(state, config, history) {
   const units = safeUnits(state, config, history);
   const { ops } = history;
   const single = config.compress.mode === 'message';
   const runs = [];
   for (let i = 0; i < units.length; i++) {
     const first = units[i];
-    if (first.first < start || !first.safe || single && (first.first !== first.last || first.through !== i || history.source[first.first].role === 'custom')) continue;
+    if (!first.safe || single && (first.first !== first.last || first.through !== i || history.source[first.first].role === 'custom')) continue;
     const span = { first: first.first, last: first.last, user: !!first.user, tokens: 0, count: 0, consumed: [] };
     let through = first.through;
     for (let k = i; k <= through; k++) {
@@ -349,25 +402,23 @@ export function candidates(state, config, history, start = history.window) {
     else run.push(span);
   }
   const spans = [];
-  let overhead = reserve;
-  let more = false;
-  for (const run of runs) {
-    for (let cursor = 0; cursor < run.length;) {
-      if (spans.length === maxSpans) { more = true; break; }
-      const batch = run.slice(cursor, cursor + maxSpans - spans.length);
-      const available = batch.reduce((sum, span) => sum + span.tokens, 0) - recoveryCost(history, batch);
-      if (available <= minimumNet + reserve + 32) {
-        if (spans.length && cursor + batch.length < run.length) more = true;
-        cursor += batch.length;
-        continue;
+  const weight = run => run.reduce((sum, span) => sum + span.tokens, 0);
+  const eligible = runs.filter(run => weight(run) - recoveryCost(history, run) > minimumNet + reserve + 32);
+  const total = eligible.reduce((sum, run) => sum + weight(run), 0);
+  const target = Math.sqrt(total * reserve);
+  for (const run of eligible) {
+    let prior;
+    for (const span of run) {
+      if (prior && !prior.user && !span.user && !prior.consumed.length && !span.consumed.length &&
+          prior.tokens < target && span.tokens < target && history.source[prior.last]?.stopReason !== 'stop') {
+        join(prior, span);
+      } else {
+        spans.push(span);
+        prior = span;
       }
-      overhead += 32;
-      spans.push(...batch);
-      cursor += batch.length;
     }
-    if (more) break;
   }
-  const room = spans.reduce((sum, span) => sum + span.tokens, 0) - recoveryCost(history, spans) - overhead;
+  const room = total - recoveryCost(history, spans) - reserve - 32 * eligible.length;
   const reason = runs.length ? 'Too little saving after protection, restored reads and overhead.' : 'No closed steps outside the active or protected boundary.';
-  return { start, spans, reason, room, more };
+  return { spans, reason, room, target };
 }

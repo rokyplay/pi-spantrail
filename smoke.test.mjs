@@ -64,7 +64,9 @@ test('stock Pi previews and compresses a completed step without changing the liv
   assert.deepEqual(errors, []);
   await submit('preview', []);
   const preview = await runner.emitContext(structuredClone(messages));
-  assert.ok(preview.some(message => /\[DCP [a-f0-9]+ end\]/u.test(JSON.stringify(message))));
+  assert.deepEqual(preview.slice(0, -1), messages.slice(0, -1));
+  assert.match(preview.at(-1).content.at(-1).text, /\[DCP preview .*\n• 2–4 read\+reply\n/u);
+  assert.doesNotMatch(JSON.stringify(messages), /DCP preview/u);
   const result = await submit('commit', ['Read the sample successfully.']);
   const projected = await runner.emitContext(messages);
   assert.deepEqual(errors, []);

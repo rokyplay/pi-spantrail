@@ -39,18 +39,32 @@ const paths = [...files.keys()].sort();
 files.set('SHA256SUMS', paths.map(path => `${digest(files.get(path))}  ${path}\n`).join(''));
 const stage = await mkdtemp(join(output, 'stage-'));
 try {
-  for (const [path, data] of files) {
-    const file = join(stage, name, path);
-    await mkdir(dirname(file), { recursive: true });
-    await writeFile(file, data);
+  async function pack(directory, entries) {
+    for (const [path, data] of entries) {
+      const file = join(stage, directory, path);
+      await mkdir(dirname(file), { recursive: true });
+      await writeFile(file, data);
+    }
+    const tar = execFileSync('tar', ['--format=ustar', '--sort=name', '--mtime=@0', '--owner=0', '--group=0', '--numeric-owner',
+      '--mode=u=rwX,go=rX', '-cf', '-', directory], { cwd: stage, env: { PATH: process.env.PATH, LC_ALL: 'C' }, maxBuffer: 8 << 20 });
+    return gzipSync(tar, { level: 9 });
   }
-  const tar = execFileSync('tar', ['--format=ustar', '--sort=name', '--mtime=@0', '--owner=0', '--group=0', '--numeric-owner',
-    '--mode=u=rwX,go=rX', '-cf', '-', name], { cwd: stage, env: { PATH: process.env.PATH, LC_ALL: 'C' }, maxBuffer: 8 << 20 });
-  const bytes = gzipSync(tar, { level: 9 });
+  const bytes = await pack(name, files);
   const checksum = `${digest(bytes)}  ${archive}\n`;
   await writeFile(join(output, archive), bytes);
   await writeFile(join(output, `${archive}.sha256`), checksum);
-  process.stdout.write(checksum);
+  const included = ['dist/index.js', 'LICENSE', 'LICENSE.pi-dcp', 'NOTICE', 'README.md'];
+  const published = new Map(included.map(path => [path, files.get(path)]));
+  published.set(`source/${archive}`, bytes);
+  published.set(`source/${archive}.sha256`, checksum);
+  const fields = ['name', 'version', 'displayName', 'description', 'type', 'license', 'repository', 'engines', 'pi', 'peerDependencies'];
+  const pkg = Object.fromEntries(fields.map(key => [key, manifest[key]]));
+  pkg.files = [...published.keys()];
+  pkg.publishConfig = { access: 'public' };
+  published.set('package.json', `${JSON.stringify(pkg, null, 2)}\n`);
+  const npm = await pack('package', published);
+  await writeFile(join(output, `${name}.tgz`), npm);
+  process.stdout.write(`${checksum}${digest(npm)}  ${name}.tgz\n`);
 } finally {
   await rm(stage, { recursive: true, force: true });
 }

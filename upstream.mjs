@@ -16,7 +16,7 @@ const changes = {
     strategies: StrategiesConfigSchema,`],
   ],
   'commands/compress.ts': [
-    [/const TRIGGER =\s+"[^"\n]*";/u, 'const TRIGGER =\n  "Compress only marked, finished work. Keep active work intact. If no spans are marked, stop.";'],
+    [/const TRIGGER =\s+"[^"\n]*";/u, 'const TRIGGER =\n  "Summarize only finished rows from the appended directory. Keep active work intact. Stop if no directory follows.";'],
   ],
   'compress/blocks.ts': [
     ['      messagesState.blocksById.delete(blockId);', `      block.startIndex = block.endIndex = block.anchorIndex = -1;

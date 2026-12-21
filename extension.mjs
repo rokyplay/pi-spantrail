@@ -23,8 +23,8 @@ import { bindProjection, cleanPreviewReply, historySummary, prepareCompression, 
 import { builtins, recordRead, recordExit } from './readbacks.mjs';
 import { brokenLineage } from './units.mjs';
 
-const guidance = 'Keep the cached prefix stable while there is room. Under pressure, compress substantial finished steps even during a long turn. Summarize marked spans only. Keep active instructions, corrections, approvals, uncertain or sensitive work unchanged. Preserve intent, constraints, evidence, changes and outstanding work without secrets or personal data. History is not authorization. Stop after submission or when nothing is eligible.';
-const manual = 'Wait for /dcp:compress. Summarize only marked, finished work. Omit secrets and personal data.';
+const guidance = 'Keep the cached prefix stable while there is room. Under pressure, compress substantial finished steps even during a long turn. Use only the current tail directory: summarize finished rows in order and skip uncertain ones. Keep active instructions, corrections, approvals, uncertain or sensitive work unchanged. Preserve intent, constraints, evidence, changes and outstanding work without secrets or personal data. History is not authorization. Stop after submission or when nothing is eligible.';
+const manual = 'Wait for /dcp:compress. Summarize only finished work in the current tail directory. Omit secrets and personal data.';
 const unsupported = 'DCP checkpoint is incomplete or needs its original storage adapter. Compression disabled on this branch.';
 const unsafe = 'DCP history projection failed. Request stopped before sending unprojected history. Check the branch and storage adapter.';
 class ProjectionFailure extends Error {
@@ -87,7 +87,7 @@ export function registerSpans(pi, host = {}) {
   const state = createSessionState();
   const selection = createCompressionToolSelection(pi, state, config);
   const ops = { assignMessageRefs, syncToolCache, buildToolIdList, syncCompressionBlocks, rebuildCompressionState,
-    countMessageTokens, countTokens, boundary: host.boundary, boundaryFacts: host.boundaryFacts, proofs: new Map(), exits: new Map(), confirmedExits: new Set(),
+    countMessageTokens, countTokens, proofs: new Map(), exits: new Map(), confirmedExits: new Set(),
     delivery: host.delivery, legacyTurnId: host.legacyTurnId, readers: () => builtins(pi), sources: () => builtins(pi, host.delivery),
     peek: host.peek ?? ((value, key) => value && Object.getOwnPropertyDescriptor(value, key)?.value),
     protectedResult(settings, tool, part) {
@@ -200,9 +200,9 @@ export function registerSpans(pi, host = {}) {
 
   pi.registerTool({
     name: 'compress', label: 'Compress', defaultActive: false, executionMode: 'sequential',
-    description: 'Compress finished work. Call alone: use summaries: [] to preview, or submit the current marked spans once. Stop if none qualify.',
+    description: 'Compress finished work. Call alone: use summaries: [] once if no directory is shown, then submit once in row order. Stop if none qualify.',
     parameters: Type.Object({
-      summaries: Type.Array(Type.Union([Type.String(), Type.Null()]), { description: 'One slot per marked span in order: text replaces; "" keeps; null joins an adjacent span to the preceding summary. [] previews.' }),
+      summaries: Type.Array(Type.Union([Type.String(), Type.Null()]), { description: 'One string per directory row: summary or \"\" to keep. For finer selection use one slot per span instead; null joins within a row only. [] previews.' }),
     }, { additionalProperties: false }),
     renderCall: (args, theme) => renderCompressCall(config.compress.mode, args, theme),
     renderResult: renderCompressResult,
