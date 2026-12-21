@@ -99,11 +99,12 @@ jobs:
           code=$(curl -sS --retry 3 -o "$metadata" -w '%{http_code}' "$url")
           if [[ $code == 404 ]]; then
             npm publish "$file" --ignore-scripts --access public --provenance --registry=https://registry.npmjs.org/
-            curl -fsS --retry 5 --retry-all-errors -o "$metadata" "$url"
-            jq -e '.dist.attestations.provenance.predicateType' "$metadata"
+            echo 'npm accepted the upload; waiting for registry visibility without republishing.'
+            curl -fsS --retry 40 --retry-all-errors --retry-delay 15 --retry-max-time 600 --max-time 30 -o "$metadata" "$url"
           else
             test "$code" = 200
           fi
+          jq -e '.dist.attestations.provenance.predicateType' "$metadata"
           jq -e --arg version "$version" --arg sri "$sri" '
             .name == "pi-spantrail" and .version == $version and .dist.integrity == $sri' "$metadata"
 
