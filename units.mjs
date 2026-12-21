@@ -1,0 +1,373 @@
+import { recoveryCost } from './readbacks.mjs';
+
+export const reserve = 128;
+export const minimumNet = 128;
+const maxSpans = 20;
+const tiny = 96;
+
+export function tools(message) {
+  return message?.role === 'assistant' && Array.isArray(message.content) ? message.content.filter(part => part?.type === 'toolCall') : [];
+}
+
+export function userInput(message) {
+  return message.role === 'user' && !message.customType && ['interactive', 'rpc'].includes(message.source);
+}
+
+export function beginsTurn(messages, index) {
+  const message = messages[index];
+  if (message.role === 'compactionSummary' || message.role === 'branchSummary') return true;
+  if (message.role !== 'user' || message.customType || message.source === 'extension') return false;
+  let cursor = index - 1;
+  while (messages[cursor]?.role === 'custom') cursor--;
+  const previous = messages[cursor];
+  return !previous || userInput(message) && (previous.role === 'compactionSummary' || previous.role === 'branchSummary' ||
+    previous.role === 'assistant' && ['stop', 'aborted', 'error', 'length'].includes(previous.stopReason) && !tools(previous).length);
+}
+
+export function conflictIndex(messages, offset = 0, prior) {
+  const index = prior ?? { calls: new Set(), replies: new Set(), conflicts: new Set() };
+  const record = (set, id) => {
+    if (typeof id !== 'string' || !id.trim() || set.has(id)) index.conflicts.add(id);
+    set.add(id);
+  };
+  for (let i = offset; i < messages.length; i++) {
+    const message = messages[i];
+    if (message.role === 'toolResult') record(index.replies, message.toolCallId);
+    for (const call of tools(message)) record(index.calls, call.id);
+  }
+  return index;
+}
+
+export function completedBatch(state, source, conflicts, index, requireSuccess = false) {
+  const message = source[index];
+  const calls = tools(message);
+  return calls.length > 0 && ['toolUse', 'stop'].includes(message.stopReason) && calls.every(part => {
+    const call = state.toolParameters.get(part.id);
+    const result = source[call?.resultIndex];
+    return typeof part.name === 'string' && part.name.trim() && !conflicts.has(part.id) && call?.assistantIndex === index &&
+      call.resultIndex > index && call.resultIndex <= index + calls.length && result?.role === 'toolResult' &&
+      result.toolCallId === part.id && result.toolName === part.name && result.nestedCalls === undefined && !result.parentToolCallId &&
+      (result.isError === false || !requireSuccess && result.isError === true && portableBoundary(result, part));
+  });
+}
+
+export function brokenLineage(snapshot, blocks) {
+  const invalid = new Set();
+  for (const raw of snapshot.blocks) {
+    const children = blocks.get(raw.blockId)?.consumedBlockIds;
+    const consumed = raw.consumedBlockIds ?? [];
+    if (!children || !Array.isArray(consumed) || children.length !== consumed.length || children.some(id => id >= raw.blockId)) invalid.add(raw.blockId);
+  }
+  return invalid;
+}
+
+function paired(state, messages, id, conflicts) {
+  const call = state.toolParameters.get(id);
+  if (!call || conflicts.has(id) || call.resultIndex === undefined || call.resultIndex <= call.assistantIndex) return;
+  const assistant = messages[call.assistantIndex];
+  const result = messages[call.resultIndex];
+  if (!['stop', 'toolUse'].includes(assistant.stopReason) || call.resultIndex > call.assistantIndex + tools(assistant).length ||
+      result?.role !== 'toolResult' || result.toolCallId !== id || !call.tool || result.toolName !== call.tool) return;
+  return call;
+}
+
+function measured(message) {
+  return message?.role === 'assistant' && typeof message.responseId === 'string' && !!message.responseId &&
+    Number.isFinite(message.timestamp) && Number.isSafeInteger(message.usage?.totalTokens) && message.usage.totalTokens > 0;
+}
+
+function supersededBatch(branch, source, i, end, edits, ops) {
+  const [batch, user, next] = source.slice(i, i + 3);
+  if (end < i + 2 || !measured(batch) || !measured(next) || batch.responseId === next.responseId ||
+      user.role !== 'user' || user.customType || (user.source !== undefined && !userInput(user)) ||
+      edits.positions.has(i) || edits.positions.has(i + 1) || edits.positions.has(i + 2)) return false;
+  const calls = tools(batch);
+  const at = branch.findIndex(entry => entry.type === 'message' && entry.message.role === 'assistant' && entry.message.responseId === batch.responseId);
+  if (at < 0) return false;
+  const original = branch[at].message;
+  const parts = tools(original);
+  if (!measured(original) || original.timestamp !== batch.timestamp || original.stopReason !== 'toolUse' || parts.length !== calls.length ||
+      !parts.every((part, k) => part.id === calls[k].id && part.name === calls[k].name &&
+        ['read', 'ls', 'grep', 'find', 'bash'].includes(part.name) && ops.peek(part, 'arguments') && portableBoundary(original, part))) return false;
+  let cursor = at + 1;
+  const marker = branch[cursor];
+  const turn = marker && ops.legacyTurnId?.(marker);
+  if (turn) {
+    if (branch.some(entry => entry !== marker && ops.legacyTurnId(entry) === turn)) return false;
+    cursor++;
+  } else if (!userInput(user)) return false;
+  const [patch, input, reply] = branch.slice(cursor, cursor + 3);
+  if (patch?.type !== 'message' || patch.message.role !== 'system' || !patch.message.sections ||
+      !Array.isArray(patch.message.toolsAdded) || !patch.message.toolsAdded.length ||
+      input?.type !== 'message' || input.message.role !== 'user' || input.message.customType || input.message.source !== user.source ||
+      input.message.timestamp !== user.timestamp || reply?.type !== 'message' || reply.message.responseId !== next.responseId ||
+      reply.message.timestamp !== next.timestamp || reply.message.stopReason !== next.stopReason || !measured(reply.message)) return false;
+  for (let k = at + 1; k <= cursor + 2; k++) if (branch[k].parentId !== branch[k - 1].id) return false;
+  const following = tools(reply.message);
+  const visible = tools(next);
+  if (following.length !== visible.length || following.some((part, k) => part.id !== visible[k].id || part.name !== visible[k].name)) return false;
+  if (!following.length) return next.stopReason === 'stop';
+  if (next.stopReason !== 'toolUse' || i + 2 + following.length > end) return false;
+  const replies = source.slice(i + 3, i + 3 + following.length);
+  return replies.every((result, k) => result.role === 'toolResult' && !edits.positions.has(i + 3 + k) &&
+    following.some(part => part.id === result.toolCallId && part.name === result.toolName)) && replies.some(result => result.isError === false);
+}
+
+function validateMembers(state, messages, index, block, readOnly, superseded) {
+  for (const i of block.directMessageIndices) {
+    const message = messages[i];
+    const calls = tools(message);
+    if (calls.some(call => typeof call.name !== 'string' || !call.name.trim())) return false;
+    if (calls.length && calls.every(({ id }) => !index.replies.has(id))) {
+      if (!calls.every(({ id }) => !index.conflicts.has(id) && state.toolParameters.get(id)?.assistantIndex === i)) return false;
+      if (!['aborted', 'error'].includes(message.stopReason) &&
+          !(message.stopReason === 'toolUse' && superseded(i, block.endIndex))) return false;
+      readOnly.add(block.blockId);
+      continue;
+    }
+    const ids = message.role === 'toolResult' ? [message.toolCallId] : calls.map(call => call.id);
+    for (const id of ids) {
+      const pair = paired(state, messages, id, index.conflicts);
+      if (!pair || pair.assistantIndex < block.startIndex || pair.resultIndex > block.endIndex) return false;
+    }
+  }
+  return true;
+}
+
+export function recoverBlocks(state, messages, index, edits, ops, manager) {
+  let branch;
+  const superseded = (i, end) => supersededBatch(branch ??= manager.getBranch(), messages, i, end, edits, ops);
+  const graph = state.prune.messages;
+  const blocks = graph.blocksById;
+  const invalid = new Set(ops.broken);
+  let toolConflict;
+  const stale = new Set();
+  const readOnly = new Set();
+  const ordered = [...blocks.values()].sort((a, b) => a.blockId - b.blockId);
+  for (const block of ordered) {
+    const { blockId, startIndex, endIndex, compressToolCallId } = block;
+    const owner = paired(state, messages, compressToolCallId, index.conflicts);
+    if (!owner || owner.tool !== 'compress' || owner.status !== 'completed' || messages[owner.resultIndex].isError !== false || owner.assistantIndex <= endIndex ||
+        startIndex < 0 || block.anchorIndex !== startIndex || !block.summary.trim()) {
+      invalid.add(blockId);
+      continue;
+    }
+    if (edits.positions.has(owner.assistantIndex) || edits.positions.has(owner.resultIndex) ||
+        edits.changes.some(([i, at]) => startIndex <= i && i <= endIndex && at > owner.assistantIndex)) stale.add(blockId);
+    const children = block.consumedBlockIds.map(id => blocks.get(id)).sort((a, b) => a.startIndex - b.startIndex);
+    let last = startIndex - 1;
+    for (const child of children) {
+      if (stale.has(child.blockId)) stale.add(blockId);
+      if (readOnly.has(child.blockId)) readOnly.add(blockId);
+      if (invalid.has(child.blockId) || child.startIndex <= last || child.endIndex > endIndex ||
+          state.toolParameters.get(child.compressToolCallId)?.resultIndex >= owner.assistantIndex) invalid.add(blockId);
+      last = child.endIndex;
+    }
+    if (!stale.has(blockId) && !invalid.has(blockId) && !validateMembers(state, messages, index, block, readOnly, superseded)) {
+      invalid.add(blockId);
+      toolConflict ??= blockId;
+    }
+  }
+  let rebuild = invalid.size || stale.size;
+  for (;;) {
+    for (const { activeBlockIds, blockIds } of graph.byMessageIndex.values()) {
+      if (activeBlockIds.length <= 1) continue;
+      for (const id of blockIds) invalid.add(id);
+      rebuild = true;
+    }
+    if (!rebuild) break;
+    const eligible = new Set();
+    for (const block of ordered) {
+      if (block.consumedBlockIds.some(id => invalid.has(id))) invalid.add(block.blockId);
+      if (!invalid.has(block.blockId) && !stale.has(block.blockId)) eligible.add(block.blockId);
+    }
+    ops.rebuildCompressionState(state, eligible);
+    rebuild = false;
+  }
+  return { invalid, stale, readOnly, toolConflict };
+}
+
+function portableBoundary(message, call) {
+  return message.role !== 'custom' && !['subagent', 'subagent_wait', 'interactive_shell', 'compress', 'recall'].includes(call?.name) &&
+    !call?.arguments?.async && !call?.arguments?.background && !message.details?.asyncId && !message.details?.runId &&
+    !message.details?.interrupted && !message.details?.aborted && !message.details?.cancelled &&
+    !['pending', 'running', 'aborted', 'cancelled', 'interrupted'].includes(message.details?.status);
+}
+
+function safeText(message) {
+  return typeof message.content === 'string' ? !!message.content.trim() : Array.isArray(message.content) &&
+    message.content.every(part => part?.type === 'text' && typeof part.text === 'string');
+}
+
+function dependencies(ops, runs, unit, message, call) {
+  const completions = ops.boundaryFacts?.(message) ?? [];
+  if (!Array.isArray(completions)) return false;
+  const open = new Set(completions.map(run => run?.runId));
+  const boundary = ops.boundary ?? portableBoundary;
+  const valid = boundary(message, call, open, portableBoundary);
+  let paired = valid;
+  for (const run of completions) {
+    const id = run?.runId;
+    if (!id || !runs.has(id)) {
+      paired = false;
+      if (id) runs.set(id, { start: unit, ends: [] });
+      continue;
+    }
+    const prior = runs.get(id);
+    prior.ends.push(unit);
+    if (!valid || run.status !== 'completed') prior.start.safe = false;
+  }
+  if (!valid) return false;
+  for (const id of open) {
+    if (runs.has(id)) {
+      runs.get(id).start.safe = false;
+      paired = false;
+    } else runs.set(id, { start: unit, ends: [] });
+  }
+  return paired;
+}
+
+function connect(runs) {
+  const edges = [];
+  for (const { start, ends } of runs.values()) {
+    if (ends.length === 1 && ends[0].index === start.index + 1) edges.push([start, ends[0]]);
+    else for (const unit of [start, ...ends]) unit.safe = false;
+  }
+  for (const [start, end] of edges) if (!start.safe) end.safe = false;
+  for (const [start, end] of edges.reverse()) {
+    if (!end.safe) start.safe = false;
+    else if (start.safe) start.through = end.index;
+  }
+}
+
+function safeUnits(state, config, history) {
+  const { source, starts, conflicts, ops, lastWork, protectedAt } = history;
+  const graph = state.prune.messages;
+  const units = [];
+  const runs = new Map();
+  const active = starts.at(-1);
+  const single = config.compress.mode === 'message';
+  const real = new Set(starts);
+  for (let i = 0; i < source.length && i < protectedAt; i++) {
+    const message = source[i];
+    const index = units.length;
+    const unit = { first: i, last: i, index, through: index, safe: false };
+    units.push(unit);
+    const block = graph.blocksById.get(graph.activeByAnchorIndex.get(i));
+    if (block?.active) {
+      unit.last = block.endIndex;
+      unit.block = block.blockId;
+      unit.safe = !history.recovery.readOnly.has(unit.block) && unit.last < protectedAt && (!single || i === unit.last) && !/\n---\n\[(?:Protected |Sub-Agent Results:)/u.test(block.summary) &&
+        !block.effectiveMessageIndices.some(j => graph.byMessageIndex.get(j).blockIds.some(id => graph.blocksById.get(id).deactivatedByUser) ||
+          (source[j].role === 'user' && (config.compress.protectUserMessages || config.compress.protectTags)) ||
+          (source[j].role === 'toolResult' && (source[j].nestedCalls !== undefined || state.subAgentResultCache.has(source[j].toolCallId) || ops.protectedCall(config, state.toolParameters.get(source[j].toolCallId)))));
+      i = unit.last;
+      continue;
+    }
+    if (history.edited.has(i) || graph.byMessageIndex.get(i)?.blockIds.length || active === undefined || i < starts[0]) continue;
+    if (message.role === 'user') {
+      unit.user = real.has(i);
+      unit.safe = unit.user && userInput(message) && i < active && !config.compress.protectUserMessages && safeText(message) &&
+        (!config.compress.protectTags || !/<protect>/iu.test(typeof message.content === 'string' ? message.content : message.content.map(part => part.text).join('')));
+      continue;
+    }
+    if (message.role === 'custom') {
+      unit.safe = safeText(message) && dependencies(ops, runs, unit, message);
+      continue;
+    }
+    if (message.role !== 'assistant' || !Array.isArray(message.content) || !['stop', 'toolUse'].includes(message.stopReason) ||
+        message.content.some(part => !['text', 'toolCall', 'thinking'].includes(part?.type) || part.type === 'text' && typeof part.text !== 'string')) continue;
+    const calls = tools(message);
+    const live = i >= active && i === lastWork;
+    if (!calls.length) {
+      unit.safe = !live && message.stopReason === 'stop' && message.content.some(part => part.type === 'text' && part.text?.trim());
+      continue;
+    }
+    if (i + calls.length >= protectedAt || !completedBatch(state, source, conflicts, i)) continue;
+    unit.safe = !live;
+    for (const part of calls) {
+      const call = state.toolParameters.get(part.id);
+      const result = source[call.resultIndex];
+      if (history.edited.has(call.resultIndex) || !safeText(result) ||
+          state.prune.tools.has(part.id) || state.subAgentResultCache.has(part.id) || ops.protectedCall(config, call) ||
+          !dependencies(ops, runs, unit, result, part)) unit.safe = false;
+    }
+    if (unit.safe) {
+      unit.last += calls.length;
+      i = unit.last;
+    }
+  }
+  connect(runs);
+  let finished = real.has(protectedAt) && source[protectedAt - 1]?.stopReason === 'stop';
+  for (let i = units.length - 1; i >= 0; i--) {
+    const unit = units[i];
+    if (unit.user) {
+      unit.safe &&= finished;
+      finished = source[unit.first - 1]?.stopReason === 'stop';
+    } else if (!unit.safe) finished = false;
+  }
+  return units;
+}
+
+function join(a, b) {
+  a.last = b.last;
+  a.tokens += b.tokens;
+  a.count += b.count;
+  a.consumed.push(...b.consumed);
+}
+
+export function candidates(state, config, history, start = history.window) {
+  const units = safeUnits(state, config, history);
+  const { ops } = history;
+  const single = config.compress.mode === 'message';
+  const runs = [];
+  for (let i = 0; i < units.length; i++) {
+    const first = units[i];
+    if (first.first < start || !first.safe || single && (first.first !== first.last || first.through !== i || history.source[first.first].role === 'custom')) continue;
+    const span = { first: first.first, last: first.last, user: !!first.user, tokens: 0, count: 0, consumed: [] };
+    let through = first.through;
+    for (let k = i; k <= through; k++) {
+      const unit = units[k];
+      through = Math.max(through, unit.through);
+      span.last = unit.last;
+      if (unit.block) span.consumed.push(unit.block);
+      for (let j = unit.first; j <= unit.last; j++) {
+        const projected = history.at(j);
+        if (!projected) continue;
+        span.tokens += ops.countMessageTokens(projected);
+        span.count++;
+      }
+    }
+    i = through;
+    if (span.user && span.tokens < tiny) continue;
+    let run = runs.at(-1);
+    const prior = run?.at(-1);
+    if (single || prior?.last !== span.first - 1) runs.push(run = []);
+    const joinsSmall = run.length && !span.user && !prior.user && !prior.consumed.length && !span.consumed.length &&
+      span.tokens < tiny && (span.count === 1 || prior.tokens < tiny);
+    if (joinsSmall) join(prior, span);
+    else run.push(span);
+  }
+  const spans = [];
+  let overhead = reserve;
+  let more = false;
+  for (const run of runs) {
+    for (let cursor = 0; cursor < run.length;) {
+      if (spans.length === maxSpans) { more = true; break; }
+      const batch = run.slice(cursor, cursor + maxSpans - spans.length);
+      const available = batch.reduce((sum, span) => sum + span.tokens, 0) - recoveryCost(history, batch);
+      if (available <= minimumNet + reserve + 32) {
+        if (spans.length && cursor + batch.length < run.length) more = true;
+        cursor += batch.length;
+        continue;
+      }
+      overhead += 32;
+      spans.push(...batch);
+      cursor += batch.length;
+    }
+    if (more) break;
+  }
+  const room = spans.reduce((sum, span) => sum + span.tokens, 0) - recoveryCost(history, spans) - overhead;
+  const reason = runs.length ? 'Too little saving after protection, restored reads and overhead.' : 'No closed steps outside the active or protected boundary.';
+  return { start, spans, reason, room, more };
+}

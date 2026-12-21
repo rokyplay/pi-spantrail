@@ -1,0 +1,50 @@
+Spantrail for Pi 0.1.0
+Copyright (C) 2026 Spantrail contributors
+
+The new work and the combination in this package are licensed under the
+GNU Affero General Public License, version 3 or (at your option) any later
+version (SPDX: AGPL-3.0-or-later). There is no warranty, including for
+merchantability or fitness for a particular purpose. See LICENSE for the
+complete terms. This notice applies only to Spantrail for Pi.
+
+LICENSE is the unmodified GNU AGPL version 3 text, 19 November 2007,
+Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>.
+Canonical text: https://www.gnu.org/licenses/agpl-3.0.txt
+Local source: Debian common-licenses, AGPL-3.0, SHA-256
+0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0.
+
+Attribution and changes (2026-12-21)
+
+* Dynamic Context Pruning: Tarquinen and contributors,
+  https://github.com/Tarquinen/opencode-dynamic-context-pruning
+  https://github.com/Opencode-DCP/opencode-dynamic-context-pruning
+  (current project: AGPL-3.0-or-later). Credit for the original approach
+  and DCP lineage, including any earlier material carried through Pi Vault.
+  This is an independent Pi integration, not an upstream release. The MIT
+  notice below does not supersede the terms of any earlier material.
+* Pi Vault, @pi-vault/pi-dcp 0.11.0, Copyright (c) 2026 Lanh Hoang,
+  https://github.com/pi-vault/pi-dcp. Its MIT terms and copyright notice
+  are reproduced verbatim in LICENSE.pi-dcp. The included Pi Vault material
+  includes command, help and interface text.
+  Source: https://registry.npmjs.org/@pi-vault/pi-dcp/-/pi-dcp-0.11.0.tgz
+  sha512-wDbFEna6dbNJ43QlediM81EFm2Ikc+4HoFMhG85xEv38t6z5rVqMHt1EHDdbnCv1BZeAOjoAcW31q3Sayu9mlA==
+  The build uses selected modules for block graphs, protection, permission,
+  stable message references, estimates, configuration, commands, rendering
+  and checkpoint codecs. Changes: replace the extension entry, context
+  projection, execution and checkpoint lifecycle; adapt the selected modules
+  in memory for closed steps, merged summary ancestry, projected estimates,
+  reminders, lazy metadata, native persistence and optional storage. Added
+  exact-result folding and read-only branch recall in the new integration.
+  The Pi Vault prompts directory (including the context-limit reminder
+  also found in OpenCode DCP) and subagent modules are excluded. The build
+  replaces the manual trigger and automatic reminders. The release archive
+  includes unmodified build inputs in source/pi-dcp/src, a generated minimal
+  package descriptor, the MIT license and a SHA256SUMS inventory. See
+  upstream.mjs for the adaptations and README.md for rebuilding.
+* Pi SDK, agent core, Pi TUI and TypeBox are external peers. esbuild is a
+  build tool. Their implementations are not redistributed in the bundle.
+
+This license choice does not settle historical provenance, grant rights
+in third-party material, or relicense upstream copies or unrelated works.
+Review provenance, notices and corresponding source obligations before any
+redistribution or network service.
