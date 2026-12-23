@@ -1,8 +1,21 @@
 import { recoveryCost } from './readbacks.mjs';
 
-export const reserve = 128;
-export const minimumNet = 128;
+export const stored = '[Stored in earlier summary]';
+const groupingScale = 128;
 const tiny = 96;
+
+export function historySummary(summary) {
+  const body = summary.replace(/^\[Compressed Block (b\d+)\]\n([\s\S]*)\n\[End Block \1\]$/u, '$2');
+  return `[Earlier conversation summary, not a new request]\n${body}\n[End of summary]`;
+}
+
+export function compressionEstimate(ops, count, before, after, recovery, summaries, size, skipped = '') {
+  const available = before - after - recovery - ops.countTokens(`compress ${JSON.stringify({ summaries })}`);
+  const receipt = net => `Compressed ${count} ${count === 1 ? 'message' : 'messages'} into ${size} ${size === 1 ? 'summary' : 'summaries'}: ~${before} → ~${after} tokens; ~${net} net saved (~4 chars/token)${skipped ? `; ${skipped}` : ''}. Stop.`;
+  const estimate = available - ops.countTokens(receipt(0));
+  const net = available - ops.countTokens(receipt(estimate));
+  return { net, receipt: () => receipt(net) };
+}
 
 export function tools(message) {
   return message?.role === 'assistant' && Array.isArray(message.content) ? message.content.filter(part => part?.type === 'toolCall') : [];
@@ -186,8 +199,26 @@ export function recoverBlocks(state, messages, index, edits, ops, manager) {
   return { invalid, stale, readOnly, toolConflict };
 }
 
+function managementResult(message, call) {
+  if (message.role !== 'toolResult') return false;
+  if (call?.name === 'subagent_supervisor') return true;
+  if (call?.name !== 'subagent') return false;
+  const action = call.arguments?.action;
+  return !!action && action !== 'resume';
+}
+
+function shellExit(details) {
+  return details?.completionReason === 'exited' || !details?.completionReason && details?.status === 'exited';
+}
+
+function shellMatches(details, args) {
+  return !args?.sessionId || args.sessionId === details?.sessionId;
+}
+
 function portableBoundary(message, call) {
-  return message.role !== 'custom' && !['subagent', 'subagent_wait', 'interactive_shell', 'compress', 'recall'].includes(call?.name) &&
+  if (managementResult(message, call)) return true;
+  if (call?.name === 'interactive_shell') return shellMatches(message.details, call.arguments) && shellExit(message.details);
+  return message.role !== 'custom' && !['subagent', 'subagent_wait'].includes(call?.name) &&
     !call?.arguments?.async && !call?.arguments?.background && !message.details?.asyncId && !message.details?.runId &&
     !message.details?.interrupted && !message.details?.aborted && !message.details?.cancelled &&
     !['pending', 'running', 'aborted', 'cancelled', 'interrupted'].includes(message.details?.status);
@@ -200,6 +231,36 @@ function safeText(message) {
 
 const terminal = new Set(['completed', 'stopped', 'failed', 'cancelled', 'canceled']);
 const isNotice = message => message.role === 'custom' && message.customType === 'subagent-notify';
+const childNotice = message => message.role === 'custom' && message.customType === 'subagent-incremental-child-notify';
+const shellTransfer = message => message.role === 'custom' && message.customType === 'interactive-shell-transfer';
+
+function completedShellSteps(state, history) {
+  const pending = new Map();
+  const closed = new Set();
+  for (let i = 0; i < history.protectedAt; i++) {
+    const message = history.source[i];
+    const transfer = shellTransfer(message);
+    if (!transfer && !(message.role === 'toolResult' && message.toolName === 'interactive_shell')) continue;
+    if (history.edited.has(i)) continue;
+    const details = history.ops.peek(message, 'details');
+    const id = details?.sessionId;
+    if (!id) continue;
+    if (!transfer) {
+      const pair = paired(state, history.source, message.toolCallId, history.conflicts);
+      if (!pair || history.edited.has(pair.assistantIndex) || !shellMatches(details, pair.parameters)) continue;
+      if (message.isError && !shellExit(details)) continue;
+      if (details.completionReason && !shellExit(details)) continue;
+      if (!pair.parameters?.sessionId || !pending.has(id)) pending.set(id, []);
+      pending.get(id).push(i);
+    }
+    if (shellExit(details)) {
+      for (const step of pending.get(id) ?? []) closed.add(step);
+      if (transfer) closed.add(i);
+      pending.delete(id);
+    }
+  }
+  return closed;
+}
 
 export function boundaryFacts(message) {
   const runs = isNotice(message) ? message.details?.runs :
@@ -211,6 +272,8 @@ export function boundaryFacts(message) {
 }
 
 export function boundary(message, call, open, completed = boundaryFacts(message) ?? []) {
+  if (managementResult(message, call)) return true;
+  if (childNotice(message)) return terminal.has(message.details?.outcome);
   if (!Array.isArray(completed)) return false;
   if (call?.name === 'subagent') {
     const details = message.details;
@@ -230,6 +293,7 @@ export function boundary(message, call, open, completed = boundaryFacts(message)
 }
 
 function dependencies(runs, unit, message, call) {
+  if (managementResult(message, call)) return true;
   const completions = boundaryFacts(message) ?? [];
   if (!Array.isArray(completions)) return false;
   const open = new Set(completions.map(run => run?.runId));
@@ -300,6 +364,7 @@ function safeUnits(state, config, history) {
   const active = starts.at(-1);
   const single = config.compress.mode === 'message';
   const real = new Set(starts);
+  const closedShell = completedShellSteps(state, history);
   for (let i = 0; i < source.length && i < protectedAt; i++) {
     const message = source[i];
     const index = units.length;
@@ -325,7 +390,7 @@ function safeUnits(state, config, history) {
       continue;
     }
     if (message.role === 'custom') {
-      unit.safe = safeText(message) && dependencies(runs, unit, message);
+      unit.safe = safeText(message) && (closedShell.has(i) || dependencies(runs, unit, message));
       continue;
     }
     if (message.role !== 'assistant' || !Array.isArray(message.content) || !['stop', 'toolUse'].includes(message.stopReason) ||
@@ -343,7 +408,8 @@ function safeUnits(state, config, history) {
       const result = source[call.resultIndex];
       if (history.edited.has(call.resultIndex) || !safeText(result) ||
           state.prune.tools.has(part.id) || state.subAgentResultCache.has(part.id) || ops.protectedCall(config, call) ||
-          !dependencies(runs, unit, result, part)) unit.safe = false;
+          (i >= active && ['compress', 'recall'].includes(part.name)) ||
+          !(closedShell.has(call.resultIndex) || dependencies(runs, unit, result, part))) unit.safe = false;
     }
     if (unit.safe) {
       unit.last += calls.length;
@@ -402,10 +468,16 @@ export function candidates(state, config, history) {
     else run.push(span);
   }
   const spans = [];
-  const weight = run => run.reduce((sum, span) => sum + span.tokens, 0);
-  const eligible = runs.filter(run => weight(run) - recoveryCost(history, run) > minimumNet + reserve + 32);
-  const total = eligible.reduce((sum, run) => sum + weight(run), 0);
-  const target = Math.sqrt(total * reserve);
+  const wrapper = ops.countTokens(historySummary(''));
+  const marginal = wrapper + ops.countTokens(`,${JSON.stringify(stored)}`);
+  let total = 0;
+  const eligible = runs.filter(run => {
+    const tokens = run.reduce((sum, span) => sum + span.tokens, 0);
+    if (tokens <= marginal) return false;
+    total += tokens;
+    return true;
+  });
+  const target = Math.sqrt(total * groupingScale);
   for (const run of eligible) {
     let prior;
     for (const span of run) {
@@ -418,7 +490,11 @@ export function candidates(state, config, history) {
       }
     }
   }
-  const room = total - recoveryCost(history, spans) - reserve - 32 * eligible.length;
-  const reason = runs.length ? 'Too little saving after protection, restored reads and overhead.' : 'No closed steps outside the active or protected boundary.';
-  return { spans, reason, room, target };
+  const recovery = recoveryCost(history, spans);
+  const count = spans.reduce((sum, span) => sum + span.count, 0);
+  const { net: room } = compressionEstimate(ops, count, total, wrapper * eligible.length, recovery, eligible.map(() => stored), eligible.length);
+  const overhead = total - recovery - room;
+  const reason = !runs.length ? 'No closed steps available.' : !eligible.length ? 'No saving: summary wrappers would exceed the available text.' :
+    `No net saving: ~${total} tokens, ~${recovery} restored reads, ~${overhead} overhead (est.).`;
+  return { spans: room > 0 ? spans : [], reason, room, target, total };
 }

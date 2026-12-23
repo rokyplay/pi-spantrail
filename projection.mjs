@@ -1,16 +1,12 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { beginsTurn, boundaryFacts, candidates, completedBatch, conflictIndex, minimumNet, recoverBlocks, reserve, tools } from './units.mjs';
+import { beginsTurn, boundaryFacts, candidates, completedBatch, compressionEstimate, conflictIndex, historySummary, recoverBlocks, stored, tools } from './units.mjs';
 import { foldReads, recallText, recoveryCost, validQuery } from './readbacks.mjs';
 
 const projections = new WeakMap();
 const stale = 'Preview changed or expired. Nothing compressed. Stop.';
 const already = 'Already checked this work. Nothing compressed. Stop.';
-const stored = '[Stored in earlier summary]';
 
-export function historySummary(summary) {
-  const body = summary.replace(/^\[Compressed Block (b\d+)\]\n([\s\S]*)\n\[End Block \1\]$/u, '$2');
-  return `[Earlier conversation summary, not a new request]\n${body}\n[End of summary]`;
-}
+export { historySummary };
 
 export function resetProjection(state) {
   projections.delete(state);
@@ -199,7 +195,10 @@ function appendNote(message, note) {
   return { ...message, content: parts };
 }
 
-const knownTools = new Set(['read', 'ls', 'find', 'grep', 'bash', 'edit', 'write', 'subagent', 'subagent_wait', 'tool_search', 'skill_search', 'lsp_diagnostics', 'lsp_hover', 'lsp_definition', 'lsp_references', 'lsp_symbols']);
+const knownTools = new Set(['read', 'ls', 'find', 'grep', 'bash', 'edit', 'write', 'subagent', 'subagent_wait', 'subagent_supervisor', 'contact_supervisor', 'interactive_shell', 'enable_interactive_shell', 'compress', 'recall', 'tool_search', 'skill_search', 'lsp_diagnostics', 'lsp_hover', 'lsp_definition', 'lsp_references', 'lsp_symbols']);
+
+const notices = new Map([['subagent-notify', 'job notice'], ['subagent-incremental-child-notify', 'child notice'],
+  ['interactive-shell-transfer', 'shell transfer'], ['dcp-history-summary', 'summary']]);
 
 function directory(history, spans, mode) {
   const rows = [];
@@ -211,7 +210,7 @@ function directory(history, spans, mode) {
     for (let j = from; j < to; j++) {
       const message = history.visible[j];
       if (message.role === 'toolResult') continue;
-      if (message.role === 'custom') add(message.customType === 'subagent-notify' ? 'job notice' : 'summary');
+      if (message.role === 'custom') add(notices.get(message.customType) ?? 'notice');
       else if (message.role === 'user') add('user');
       else {
         const calls = tools(message);
@@ -318,7 +317,8 @@ function selectionDigest(state, config, history, plan, length, source = history.
     const hidden = graph.byMessageIndex.get(i)?.activeBlockIds.length || (msg.role === 'toolResult' && state.prune.tools.has(msg.toolCallId));
     hash.update(JSON.stringify([msg.role, msg.role === 'custom' ? null : msg.timestamp, msg.stopReason, msg.toolName, msg.toolCallId,
       msg.isError, msg.customType, msg.source, hidden ? tools(msg).map(part => [part.name, part.id]) : msg.content,
-      hidden ? null : [msg.details?.asyncId, msg.details?.runId, Object.keys(msg.details ?? {}), boundaryFacts(msg),
+      hidden ? null : [msg.details?.asyncId, msg.details?.runId, msg.details?.sessionId, msg.details?.completionReason, msg.details?.status,
+        msg.details?.outcome, Object.keys(msg.details ?? {}), boundaryFacts(msg),
         msg.usage !== undefined && msg.role === 'toolResult', msg.structuredContent !== undefined, msg.nestedCalls !== undefined, state.subAgentResultCache.get(msg.toolCallId)]]));
   }
   return hash.digest('hex');
@@ -326,6 +326,10 @@ function selectionDigest(state, config, history, plan, length, source = history.
 
 function spanCount(count) {
   return `${count} ${count === 1 ? 'span' : 'spans'}`;
+}
+
+function estimate(plan) {
+  return `${spanCount(plan.spans.length)}, ~${plan.total} tokens (~4 chars/token), ~${plan.room} available before summary text`;
 }
 
 function cleanEcho(text, preview) {
@@ -389,7 +393,7 @@ export function bindProjection(state, manager, result, config, enabled) {
     const instructions = `Submit once: ${focus ? `${focus.size} strings for ★ rows only (others kept), or ${rows.length} for all rows` : `${rows.length} strings, one per row`} in order (summary or \"\" to keep). Gaps protected. ` +
       (rows.length === spans.length ? 'No joins.' : `For finer control instead use ${spans.length} slots, one per | separated span; null extends a summary only within its row.`);
     const lines = rows.map(row => `${focus?.has(row) ? '★' : '•'} ${row.labels.join(' | ')}`);
-    const title = `${header} ${spanCount(spans.length)}, ~${plan.room} tokens before summaries (est.). Visible messages (1-based, excluding system):`;
+    const title = `${header} ${estimate(plan)}. Visible messages (1-based, excluding system):`;
     note = [title, ...lines, instructions].join('\n');
     history.preview = { spans, rows, focus, digest, labels: [note, title, header, instructions, ...lines] };
   }
@@ -429,19 +433,16 @@ function selectionsFor(history, mode, preview, summaries) {
     groups.push(current);
   }
   const { countTokens } = history.ops;
-  const selected = [];
   const argumentsCopy = summaries.slice();
-  let gross = 0;
+  let before = 0;
+  let after = 0;
   for (const group of groups) {
-    const saving = group.visibleTokens - countTokens(historySummary(group.summary));
-    if (saving <= 0) continue;
-    gross += saving;
+    before += group.visibleTokens;
+    after += countTokens(historySummary(group.summary));
     argumentsCopy[group.slot] = stored;
-    selected.push(group);
   }
-  const recovery = recoveryCost(history, selected);
-  const net = gross - recovery - countTokens(JSON.stringify({ summaries: argumentsCopy })) - reserve;
-  return { selected, net, recovery, small: groups.length - selected.length, invalid };
+  const recovery = recoveryCost(history, groups);
+  return { selected: groups, argumentsCopy, before, after, recovery, invalid };
 }
 
 export function prepareCompression(state, config, getMessages, manager, callId, mode, params) {
@@ -466,16 +467,18 @@ export function prepareCompression(state, config, getMessages, manager, callId, 
     if (!plan.spans.length) return { message: `${plan.reason} Stop.` };
     const length = history.source.length;
     history.pending = { callId, leaf, session: history.session, plan, length, digest: selectionDigest(state, config, history, plan, length) };
-    return { message: `Preview: ${spanCount(plan.spans.length)}, ~${plan.room} tokens before summaries (est.). Stop if no directory follows.` };
+    return { message: `Preview: ${estimate(plan)}. Stop if no directory follows.` };
   }
   if (!preview || preview.spans.length !== summaries.length && (summaries.includes(null) ||
       preview.rows.length !== summaries.length && preview.focus?.size !== summaries.length)) return { message: 'No matching preview. Nothing compressed. Stop.' };
-  const { selected, net, recovery, small, invalid } = selectionsFor(history, mode, preview, summaries);
+  const { selected, argumentsCopy, before, after, recovery, invalid } = selectionsFor(history, mode, preview, summaries);
   if (invalid && !selected.length) return { message: 'Cannot join across a protected gap or kept span. Nothing compressed. Stop.' };
   const kept = summaries.filter(value => value === '').length;
-  const skipped = [kept && `${kept} kept`, small && `${small} too large`, invalid && `${invalid} invalid join group(s) kept intact`].filter(Boolean).join(', ');
-  const finish = 'Stop.';
-  if (!selected.length || net <= minimumNet) return { message: `Nothing compressed: ${recovery ? 'restored reads offset saving' : skipped || 'too little net saving'}. ${finish}` };
+  const skipped = [kept && `${kept} kept`, invalid && `${invalid} invalid join group(s) kept intact`].filter(Boolean).join(', ');
+  const count = selected.reduce((n, item) => n + item.visibleCount, 0);
+  const { net, receipt } = compressionEstimate(history.ops, count, before, after, recovery, argumentsCopy, selected.length, skipped);
+  if (!selected.length) return { message: `Nothing compressed: ${skipped || 'no selection'}. Stop.` };
+  if (net <= 0) return { message: `Nothing compressed: no net saving (~${before} → ~${after} tokens${recovery ? `, ~${recovery} restored` : ''}, plus call and receipt). Stop.` };
   const single = mode === 'message';
   const ref = index => state.messageIds.byIndex.get(index);
   const entries = selected.map(({ first, last, summary, consumed, visibleTokens, visibleCount }) => ({
@@ -494,10 +497,7 @@ export function prepareCompression(state, config, getMessages, manager, callId, 
       history.preview = undefined;
     },
     net,
-    receipt(result) {
-      const scope = `${selected.length} ${selected.length === 1 ? 'summary' : 'summaries'} from ${spanCount(preview.spans.length)}, ${result.messagesCompressed} visible messages`;
-      return `Compressed ${scope}; ~${net} tokens net (est.)${skipped ? `; ${skipped}` : ''}. ${finish}`;
-    },
+    receipt,
     params: { topic: 'Earlier completed work', [single ? 'targets' : 'content']: entries },
   };
 }

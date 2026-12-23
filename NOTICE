@@ -1,4 +1,4 @@
-Spantrail for Pi 0.1.1
+Spantrail for Pi 0.1.2
 Copyright (C) 2026 Spantrail contributors
 
 The new work and the combination in this package are licensed under the
@@ -13,7 +13,7 @@ Canonical text: https://www.gnu.org/licenses/agpl-3.0.txt
 Local source: Debian common-licenses, AGPL-3.0, SHA-256
 0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0.
 
-Attribution and changes (2026-12-21)
+Attribution and changes (2026-12-23)
 
 * Dynamic Context Pruning: Tarquinen and contributors,
   https://github.com/Tarquinen/opencode-dynamic-context-pruning
@@ -35,8 +35,9 @@ Attribution and changes (2026-12-21)
   in memory for closed steps, merged summary ancestry, projected estimates,
   reminders, lazy metadata, native persistence and optional storage. Added
   exact-result folding and read-only branch recall in the new integration.
-  Version 0.1.1 uses tail-only directories, adaptive grouping, validated
-  terminal receipts and independent handling of conflicting joins.
+  Version 0.1.2 distinguishes management replies, child reports and shell
+  exits from pending work, and estimates net savings across the selection
+  including summary wrappers, restored reads, call and receipt text.
   The Pi Vault prompts directory (including the context-limit reminder
   also found in OpenCode DCP) and subagent modules are excluded. The build
   replaces the manual trigger and automatic reminders. The release archive
