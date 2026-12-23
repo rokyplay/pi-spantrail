@@ -1,20 +1,29 @@
 import { recoveryCost } from './readbacks.mjs';
 
 export const stored = '[Stored in earlier summary]';
-const groupingScale = 128;
-const tiny = 96;
+export function messageBytes(message) {
+  const { content } = message;
+  if (typeof content === 'string') return Buffer.byteLength(content);
+  let bytes = 0;
+  for (const part of content ?? []) {
+    if (part.type === 'text') bytes += Buffer.byteLength(part.text);
+    if (part.type === 'thinking' && typeof part.thinking === 'string') bytes += Buffer.byteLength(part.thinking);
+    if (part.type === 'toolCall') bytes += Buffer.byteLength(part.name) + Buffer.byteLength(JSON.stringify(part.arguments ?? {}));
+  }
+  return bytes;
+}
 
 export function historySummary(summary) {
   const body = summary.replace(/^\[Compressed Block (b\d+)\]\n([\s\S]*)\n\[End Block \1\]$/u, '$2');
   return `[Earlier conversation summary, not a new request]\n${body}\n[End of summary]`;
 }
 
-export function compressionEstimate(ops, count, before, after, recovery, summaries, size, skipped = '') {
-  const available = before - after - recovery - ops.countTokens(`compress ${JSON.stringify({ summaries })}`);
-  const receipt = net => `Compressed ${count} ${count === 1 ? 'message' : 'messages'} into ${size} ${size === 1 ? 'summary' : 'summaries'}: ~${before} → ~${after} tokens; ~${net} net saved (~4 chars/token)${skipped ? `; ${skipped}` : ''}. Stop.`;
-  const estimate = available - ops.countTokens(receipt(0));
-  const net = available - ops.countTokens(receipt(estimate));
-  return { net, receipt: () => receipt(net) };
+export function compressionBytes(count, before, after, recovery, summaries, size, skipped = '') {
+  const call = Buffer.byteLength('compress') + Buffer.byteLength(JSON.stringify({ summaries }));
+  const width = String(before).length;
+  const receipt = net => `Compressed ${count} ${count === 1 ? 'message' : 'messages'} into ${size} ${size === 1 ? 'summary' : 'summaries'}: ${before} → ${after} UTF-8 bytes; net ${String(net).padStart(width)} bytes saved${recovery ? `; ${recovery} bytes restored` : ''}${skipped ? `; ${skipped}` : ''}. Stop.`;
+  const netBytes = before - after - recovery - call - Buffer.byteLength(receipt(''));
+  return { netBytes, receipt: netBytes > 0 ? receipt(netBytes) : undefined };
 }
 
 export function tools(message) {
@@ -430,20 +439,21 @@ function safeUnits(state, config, history) {
 
 function join(a, b) {
   a.last = b.last;
-  a.tokens += b.tokens;
+  a.bytes += b.bytes;
   a.count += b.count;
   a.consumed.push(...b.consumed);
 }
 
 export function candidates(state, config, history) {
   const units = safeUnits(state, config, history);
-  const { ops } = history;
+  const wrapper = Buffer.byteLength(historySummary(''));
+  const marginal = wrapper + Buffer.byteLength(`,${JSON.stringify(stored)}`);
   const single = config.compress.mode === 'message';
   const runs = [];
   for (let i = 0; i < units.length; i++) {
     const first = units[i];
     if (!first.safe || single && (first.first !== first.last || first.through !== i || history.source[first.first].role === 'custom')) continue;
-    const span = { first: first.first, last: first.last, user: !!first.user, tokens: 0, count: 0, consumed: [] };
+    const span = { first: first.first, last: first.last, user: !!first.user, bytes: 0, count: 0, consumed: [] };
     let through = first.through;
     for (let k = i; k <= through; k++) {
       const unit = units[k];
@@ -453,36 +463,34 @@ export function candidates(state, config, history) {
       for (let j = unit.first; j <= unit.last; j++) {
         const projected = history.at(j);
         if (!projected) continue;
-        span.tokens += ops.countMessageTokens(projected);
+        span.bytes += messageBytes(projected);
         span.count++;
       }
     }
     i = through;
-    if (span.user && span.tokens < tiny) continue;
+    if (span.user && span.bytes <= marginal) continue;
     let run = runs.at(-1);
     const prior = run?.at(-1);
     if (single || prior?.last !== span.first - 1) runs.push(run = []);
     const joinsSmall = run.length && !span.user && !prior.user && !prior.consumed.length && !span.consumed.length &&
-      span.tokens < tiny && (span.count === 1 || prior.tokens < tiny);
+      span.bytes <= marginal && (span.count === 1 || prior.bytes <= marginal);
     if (joinsSmall) join(prior, span);
     else run.push(span);
   }
   const spans = [];
-  const wrapper = ops.countTokens(historySummary(''));
-  const marginal = wrapper + ops.countTokens(`,${JSON.stringify(stored)}`);
   let total = 0;
   const eligible = runs.filter(run => {
-    const tokens = run.reduce((sum, span) => sum + span.tokens, 0);
-    if (tokens <= marginal) return false;
-    total += tokens;
+    const bytes = run.reduce((sum, span) => sum + span.bytes, 0);
+    if (bytes <= marginal) return false;
+    total += bytes;
     return true;
   });
-  const target = Math.sqrt(total * groupingScale);
+  const target = Math.sqrt(total * marginal);
   for (const run of eligible) {
     let prior;
     for (const span of run) {
       if (prior && !prior.user && !span.user && !prior.consumed.length && !span.consumed.length &&
-          prior.tokens < target && span.tokens < target && history.source[prior.last]?.stopReason !== 'stop') {
+          prior.bytes < target && span.bytes < target && history.source[prior.last]?.stopReason !== 'stop') {
         join(prior, span);
       } else {
         spans.push(span);
@@ -492,9 +500,9 @@ export function candidates(state, config, history) {
   }
   const recovery = recoveryCost(history, spans);
   const count = spans.reduce((sum, span) => sum + span.count, 0);
-  const { net: room } = compressionEstimate(ops, count, total, wrapper * eligible.length, recovery, eligible.map(() => stored), eligible.length);
+  const { netBytes: room } = compressionBytes(count, total, wrapper * eligible.length, recovery, eligible.map(() => stored), eligible.length);
   const overhead = total - recovery - room;
   const reason = !runs.length ? 'No closed steps available.' : !eligible.length ? 'No saving: summary wrappers would exceed the available text.' :
-    `No net saving: ~${total} tokens, ~${recovery} restored reads, ~${overhead} overhead (est.).`;
-  return { spans: room > 0 ? spans : [], reason, room, target, total };
+    `No net saving (UTF-8 bytes): ${total} input, ${recovery} restored reads, ${overhead} overhead.`;
+  return { spans: room > 0 ? spans : [], reason, count, target, total };
 }

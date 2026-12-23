@@ -10,6 +10,7 @@ const changes = {
     ['(state.compressPermission ?? config.compress.permission) === "deny"', 'state.compressPermission === "deny" || config.compress.permission === "deny"'],
   ],
   'config-schema.ts': [
+    [/    summaryBuffer: Type.Boolean\(\{[\s\S]*?\n    \}\),/u, '    summaryBuffer: Type.Boolean({ default: false, description: "Legacy compatibility only; request usage is not adjusted" }),'],
     ['    deduplication: DeduplicationConfigSchema,', `    identicalResults: Type.Boolean({ default: false }),
     deduplication: DeduplicationConfigSchema,`],
     ['    strategies: StrategiesConfigSchema,', `    recall: Type.Union([Type.Literal("allow"), Type.Literal("ask"), Type.Literal("deny")], { default: "deny" }),
@@ -23,9 +24,11 @@ const changes = {
       block.parentBlockIds = [];
       block.effectiveMessageIndices = [];
       block.effectiveToolIds = [];`],
-    ['import { countMessageTokens, countTokens } from "../utils/tokens.ts";', `import { countTokens } from "../utils/tokens.ts";
-import { historySummary } from "spans:projection";`],
-    ['      summaryTokens: countTokens(summary),', '      summaryTokens: countTokens(historySummary(summary)),'],
+    ['import { countMessageTokens, countTokens } from "../utils/tokens.ts";', 'import { historySummary } from "spans:projection";'],
+    ['      summaryTokens: countTokens(summary),', '      summaryBytes: Buffer.byteLength(historySummary(summary)),'],
+    [/  const savings =[\s\S]*?(?=\n  return \{)/u, ''],
+    ['${COMPRESSED_BLOCK_HEADER}${savings}.', '${COMPRESSED_BLOCK_HEADER}.'],
+    [/export function getActiveSummaryTokenUsage[\s\S]*?\n\}/u, ''],
     ...[['startIndex, endIndex', 'startIndex', 'endIndex', '      '], ['index, index', 'index', 'index', '    ']].map(([bounds, first, last, indent]) => {
       const line = `${indent}const selection = resolveSelection(messages, ${bounds}, state);`;
       const input = first === 'index' ? 'target' : 'entry';
@@ -35,7 +38,7 @@ ${indent}    JSON.stringify(selection.consumedBlockIds) !== JSON.stringify(${inp
 ${indent}  throw new Error("Compression boundaries changed. Nothing compressed. Stop; do not retry.");
 ${indent}}`];
     }),
-    ['      compressedTokens,\n      directMessageIndices,\n      directToolIds: entry.selection.directToolIds,', `      compressedTokens: (args.content ?? args.targets)[offset].visibleTokens,
+    ['      compressedTokens,\n      directMessageIndices,\n      directToolIds: entry.selection.directToolIds,', `      compressedBytes: (args.content ?? args.targets)[offset].visibleBytes,
       directMessageIndices,
       directToolIds: collectToolIds(messages, directMessageIndices),`],
     [/    const compressedTokens =\s+entry\.selection\.consumedBlockIds\.reduce\([\s\S]*?\}, 0\);/u, '    const visibleCount = (args.content ?? args.targets)[offset].visibleCount;'],
@@ -43,7 +46,7 @@ ${indent}}`];
     ['    totalCompressed += entry.effectiveMessageIndices.length;', '    totalCompressed += entry.visibleCount;'],
   ],
   'tui/compress-render.ts': [
-    ['      messagesCompressed: result.messagesCompressed,', '      messagesCompressed: result.messagesCompressed,\n      estimatedNetTokens: result.estimatedNetTokens,'],
+    ['      messagesCompressed: result.messagesCompressed,', '      messagesCompressed: result.messagesCompressed,\n      netBytes: result.netBytes,'],
     ['  const selected = mode === "range" ? record?.content : record?.targets;', `  const summaries = record?.summaries;
   const selected = mode === "range" ? record?.content : record?.targets;`],
     ['  if (Array.isArray(selected)) {', `  if (Array.isArray(summaries)) {
@@ -51,9 +54,15 @@ ${indent}}`];
     const label = summaries.length ? count + "/" + summaries.length + " summaries" : "preview";
     line += dcpTheme.fg("muted", " · " + label);
   } else if (Array.isArray(selected)) {`],
-    ['    if (!options.expanded) return new TruncatedText(header);', '    if (!options.expanded) return new TruncatedText(isFiniteNonNegative(meta.estimatedNetTokens) && originalText ? dcpTheme.fg("text", originalText) : header);'],
+    ['    if (!options.expanded) return new TruncatedText(header);', '    if (!options.expanded) return new TruncatedText(isFiniteNonNegative(meta.netBytes) && originalText ? dcpTheme.fg("text", originalText) : header);'],
+    ['  const originalText = extractOriginalText(result);', '  const originalText = cleanReceipt(extractOriginalText(result));'],
+    ['import { flattenDcpLabel, formatDcpTokens } from "./formatters.ts";', 'import { flattenDcpLabel } from "./formatters.ts";\nimport { cleanReceipt } from "spans:projection";'],
+    ['${formatDcpTokens(meta.compressedTokens, true)} input', '${meta.compressedBytes} input bytes'],
+    ['${formatDcpTokens(meta.summaryTokens, true)} summary', '${meta.summaryBytes} summary bytes'],
   ],
   'messages/inject.ts': [
+    ['import { getActiveSummaryTokenUsage } from "../compress/blocks.ts";', ''],
+    [/  let effectiveOverMax = overMax;[\s\S]*?\n  if \(!overMin\)/u, '  const effectiveOverMax = overMax;\n  if (!overMin)'],
     [/import \{ formatMessageMarker, formatMessageRef, getMessageKey \}[\s\S]*?import \{ stripHallucinationsFromString \} from "\.\/strip\.ts";/u, `import { formatMessageRef, getMessageKey } from "../utils/message-ids.ts";
 import { appendText } from "../utils/message-content.ts";`],
     [/import \{ CONTEXT_LIMIT_NUDGE, TURN_NUDGE, ITERATION_NUDGE \} from "\.\.\/prompts\/nudges\.ts";(?:\nimport \{ allowNudge \} from "spans:projection";)?/u, `import { allowNudge } from "spans:projection";
@@ -91,8 +100,9 @@ const ITERATION_NUDGE = TURN_NUDGE;`],
     result[i] = appendNudgeText(msg, nudgeText);`],
   ],
   'state/tool-cache.ts': [
-    ['      errorText: msg.isError ? extractToolResultText(msg) : undefined,\n      tokenCount: countMessageTokens(msg),', `      get errorText() { return msg.isError ? extractToolResultText(msg) : undefined; },
-      get tokenCount() { return countMessageTokens(msg); },`],
+    ['      errorText: msg.isError ? extractToolResultText(msg) : undefined,', '      get errorText() { return msg.isError ? extractToolResultText(msg) : undefined; },'],
+    [/^      (?:get tokenCount\(\) \{ return countMessageTokens\(msg\); \}|tokenCount: countMessageTokens\(msg\)),/mu, ''],
+    ['import { countMessageTokens } from "../utils/tokens.ts";', ''],
     [/      const parameters =\s+typeof p.arguments[\s\S]*?      const entry: ToolParameterEntry = \{[\s\S]*?filePaths: uniquePaths\(\[\.\.\.directFilePaths, \.\.\.\(result\?\.nestedFilePaths \?\? \[\]\)\]\),/u, `      const tool = (p.name as string) ?? "unknown";
       const entry: ToolParameterEntry = {
         tool,
@@ -103,9 +113,15 @@ const ITERATION_NUDGE = TURN_NUDGE;`],
           return uniquePaths([...getFilePathsFromParameters(tool, parameters), ...(result?.nestedFilePaths ?? [])]);
         },`],
     ['        error: result?.errorText,', '        get error() { return result?.errorText; },'],
-    ['        tokenCount: result?.tokenCount,', '        get tokenCount() { return result?.tokenCount; },'],
+    [/^        (?:get tokenCount\(\) \{ return result\?\.tokenCount; \}|tokenCount: result\?\.tokenCount),/mu, ''],
   ],
   'state/persistence.ts': [
+    ['    !isNonNegativeInteger(value.compressedTokens) ||\n    !isNonNegativeInteger(value.summaryTokens) ||', ''],
+    ['    compressedTokens: value.compressedTokens,\n    summaryTokens: value.summaryTokens,', `    compressedBytes: isNonNegativeInteger(value.compressedBytes) ? value.compressedBytes : undefined,
+    summaryBytes: isNonNegativeInteger(value.summaryBytes) ? value.summaryBytes : undefined,`],
+    ['function parseNumberPairs(value: unknown): Array<[string, number]> {', 'function parsePruned(value: unknown) {'],
+    ['pruneTools: parseNumberPairs(value.pruneTools)', 'pruneTools: parsePruned(value.pruneTools)'],
+    [/      isString\(entry\[0\]\) &&\n      isNonNegativeInteger\(entry\[1\]\)\n    \) \{\n      byKey.set\(entry\[0\], entry\[1\]\);/u, '      isString(entry[0])\n    ) {\n      byKey.set(entry[0], true);'],
     ['export function serializeDcpSnapshot(\n  state: SessionState,\n  ownerSessionId = state.sessionId,', `export function snapshotRefs(state: SessionState) {
   return sorted(state.messageIds.byRawId, ([a], [b]) => a.localeCompare(b));
 }
@@ -127,16 +143,53 @@ export function serializeDcpSnapshot(
     ['lifetimeCommand(sessionsParentDir: string)', 'lifetimeCommand(sessionsParentDir: string, storage)'],
     ['loadAllSessionStats(sessionsParentDir)', 'loadAllSessionStats(sessionsParentDir, storage)'],
   ],
-  'commands/register.ts': [['lifetimeCommand(parentDir)', 'lifetimeCommand(parentDir, config.storage)']],
-  'tui/panel.ts': [['loadAllSessionStats(parentDir)', 'loadAllSessionStats(parentDir, config.storage)']],
+  'commands/register.ts': [
+    ['lifetimeCommand(parentDir)', 'lifetimeCommand(parentDir, config.storage)'],
+    ['const usage = ctx.getContextUsage();', 'const usage = lastRequestUsage(ctx);'],
+  ],
+  'tui/panel.ts': [
+    ['loadAllSessionStats(parentDir)', 'loadAllSessionStats(parentDir, config.storage)'],
+    ['contextUsage: ctx.getContextUsage() ?? undefined,', 'contextUsage: lastRequestUsage(ctx),'],
+  ],
+  'commands/context.ts': [
+    [/  let tokens: string;[\s\S]*?\n  \}\n/u, '  const tokens = usage ? String(usage.tokens) : "Unavailable";\n'],
+    ['["Tokens", tokens]', '["Last request usage (tokens)", tokens]'],
+  ],
+  'commands/sweep.ts': [[', ~${result.tokensSaved} tokens saved', '']],
+  'tui/panel-model.ts': [
+    [/function formatContext\([\s\S]*?\n\}/u, 'function formatContext(usage) { return usage ? String(usage.tokens) : "Unavailable"; }'],
+    ['label: "Context", detail: formatContext', 'label: "Last request usage (tokens)", detail: formatContext'],
+    ['    detail: `${mode} · ${formatDcpTokens(block.compressedTokens, true)} tokens`,', '    detail: block.compressedBytes === undefined ? mode : `${mode} · ${block.compressedBytes} UTF-8 bytes`,'],
+    ['  estimated = false,', ''],
+    ['  return estimated ? formatDcpTokens(value, true) : String(value);', '  return `${value}`;'],
+    ['"Unavailable" : formatDcpTokens(value);', '"Unavailable" : String(value);'],
+  ],
+  'strategies/purge-errors.ts': [
+    ['import { countTokens } from "../utils/tokens.ts";', ''],
+    [/export function estimatePurgedInputSavings[\s\S]*?\n\}/u, ''],
+  ],
+  'strategies/runner.ts': [
+    ['import { estimatePurgedInputSavings, isStaleError }', 'import { isStaleError }'],
+    [/        const tokens =\n[\s\S]*?entry.tokenCount \?\? 0\);/u, ''],
+    ['      const tokens = estimatePurgedInputSavings(entry.parameters);', ''],
+    ['    const tokens = entry.tokenCount ?? 0;', ''],
+  ],
+  'tui/formatters.ts': [[/export function formatDcpTokens\([\s\S]*?\n\}/u, '']],
 };
 
 export function adapt(name, source) {
   for (const [from, to] of changes[name] ?? []) {
-    if (source.includes(to)) continue;
+    if (to && source.includes(to)) continue;
     const before = typeof from === 'string' ? from : source.match(from)?.[0];
     if (!before || source.split(before).length !== 2) throw new Error(`Unsupported Pi DCP source: ${name} (${String(from).slice(0, 60)})`);
     source = source.replace(before, () => to);
   }
-  return source;
+  if (name === 'commands/register.ts' || name === 'tui/panel.ts') source = `import { lastRequestUsage } from "spans:projection";\n${source}`;
+  if (name === 'tui/panel-model.ts') source = source.replace(/^    \{\n      id: "statistics:[^"]*token[^"]*",[\s\S]*?^    \},\n/gmu, '');
+  if (name === 'strategies/runner.ts') source = source
+    .replaceAll(', tokensSaved: 0', '').replaceAll(', tokensSaved,', ',')
+    .replaceAll(', tokens);', ', true);').replace(/^.*tokensSaved.*\n/gmu, '');
+  return source.replace(/^.*(?:pruneTokenCounter|totalPruneTokens|totalTokensSaved|import \{ formatDcpTokens \}).*\n/gmu, '')
+    .replaceAll('tokenCount: 0, ', '')
+    .replace(/(compressed|summary)Tokens/giu, '$1Bytes');
 }

@@ -16,10 +16,8 @@ import { durableStateFingerprint, restoreDcpSnapshot, serializeDcpSnapshot, snap
 import { buildToolIdList, syncToolCache } from '@pi-vault/pi-dcp/src/state/tool-cache.ts';
 import { runStrategies } from '@pi-vault/pi-dcp/src/strategies/runner.ts';
 import { createCompressionDisplayDetails, renderCompressCall, renderCompressResult } from '@pi-vault/pi-dcp/src/tui/compress-render.ts';
-import { buildCompressNotificationMinimal, buildCompressNotificationDetailed, buildMinimalMessage, buildDetailedMessage } from '@pi-vault/pi-dcp/src/tui/notification.ts';
-import { countMessageTokens, countTokens } from '@pi-vault/pi-dcp/src/utils/tokens.ts';
 import { resolveContextLimits } from '@pi-vault/pi-dcp/src/utils/context-limits.ts';
-import { bindProjection, cleanPreviewReply, historySummary, prepareCompression, prepareHistory, prepareRecall, readProjection, resetProjection } from './projection.mjs';
+import { bindProjection, cleanPreviewReply, cleanReceipt, historySummary, lastRequestUsage, prepareCompression, prepareHistory, prepareRecall, readProjection, resetProjection } from './projection.mjs';
 import { builtins, recordRead, recordExit } from './readbacks.mjs';
 import { brokenLineage } from './units.mjs';
 
@@ -32,7 +30,7 @@ class ProjectionFailure extends Error {
     const reason = blocked ? 'checkpoint unavailable' : !recovery ? 'branch unavailable' :
       recovery.toolConflict ? `tool pairing in b${recovery.toolConflict}` :
       recovery.invalid.size ? `invalid block b${recovery.invalid.values().next().value}` : `edited block b${recovery.stale.values().next().value}`;
-    super(`DCP history projection failed. Request stopped: ${reason}; exposed text reaches the projection safety limit.`);
+    super(`DCP history projection failed. Request stopped: ${reason}; last request usage reached the configured limit.`);
   }
 }
 const checkpoint = 'pi-dcp-state';
@@ -59,7 +57,19 @@ function project(state, messages, prune) {
     if (summaries !== graph.activeBlockIds.size) throw new Error(unsafe);
   }
   if (prune) messages = pruneFailedInputs(state, pruneToolOutputs(state, messages));
-  return { messages, sourceIndices };
+  return { messages: cleanHistory(messages), sourceIndices };
+}
+
+function cleanHistory(messages) {
+  let output = messages;
+  for (const [index, msg] of messages.entries()) {
+    if (msg.role !== 'toolResult' || msg.toolName !== 'compress' || !Array.isArray(msg.content)) continue;
+    const meta = msg.details?.dcpCompression;
+    if ((!meta || 'netBytes' in Object(meta)) && !msg.content.some(part => part.type === 'text' && cleanReceipt(part.text) !== part.text)) continue;
+    if (output === messages) output = messages.slice();
+    output[index] = { ...msg, details: {}, content: msg.content.map(part => part.type === 'text' ? { ...part, text: cleanReceipt(part.text) } : part) };
+  }
+  return output;
 }
 
 function notify(ctx, config, state, result) {
@@ -70,13 +80,10 @@ function notify(ctx, config, state, result) {
   if (result.blockIds) {
     const summary = config.compress.showCompression ? result.blockIds.map(id => state.prune.messages.blocksById.get(id).summary
       .replace(/^\[Compressed Block b\d+\]\n|\n\[End Block b\d+\]$/gu, '')).join('\n\n') : '';
-    message = (detailed ? buildCompressNotificationDetailed : buildCompressNotificationMinimal)({
-      ...result, summary, showCompression: config.compress.showCompression,
-    });
-  } else if (toast && result.pruned) {
-    message = detailed ? buildDetailedMessage(result, result.prunedToolNames) : buildMinimalMessage(result);
-  } else if (!toast && state.stats.totalPruneTokens) {
-    message = buildMinimalMessage({ tokensSaved: state.stats.totalPruneTokens, pruned: state.stats.toolsPruned });
+    message = `DCP · ${result.messagesCompressed} messages · ${result.compressedBytes} → ${result.summaryBytes} UTF-8 bytes · ${result.netBytes} net bytes saved`;
+    if (detailed && summary) message += `\n${summary}`;
+  } else if (toast ? result.pruned : state.stats.toolsPruned) {
+    message = `DCP · ${toast ? result.pruned : state.stats.toolsPruned} tool outputs pruned`;
   }
   if (message) toast ? ctx.ui.notify(message, 'info') : ctx.ui.setStatus('dcp', message);
 }
@@ -87,7 +94,7 @@ export function registerSpans(pi, host = {}) {
   const state = createSessionState();
   const selection = createCompressionToolSelection(pi, state, config);
   const ops = { assignMessageRefs, syncToolCache, buildToolIdList, syncCompressionBlocks, rebuildCompressionState,
-    countMessageTokens, countTokens, proofs: new Map(), exits: new Map(), confirmedExits: new Set(),
+    proofs: new Map(), exits: new Map(), confirmedExits: new Set(),
     delivery: host.delivery, legacyTurnId: host.legacyTurnId, readers: () => builtins(pi), sources: () => builtins(pi, host.delivery),
     peek: host.peek ?? ((value, key) => value && Object.getOwnPropertyDescriptor(value, key)?.value),
     protectedResult(settings, tool, part) {
@@ -227,9 +234,9 @@ export function registerSpans(pi, host = {}) {
           if (proof) ops.confirmedExits.add(proof);
         }
       }
-      result.estimatedNetTokens = plan.net;
+      result.netBytes = plan.netBytes;
       notify(ctx, config, state, result);
-      return notice(plan.receipt(result), false, createCompressionDisplayDetails(mode, result));
+      return notice(plan.receipt, false, createCompressionDisplayDetails(mode, result));
     },
   });
   pi.registerTool({
@@ -340,37 +347,34 @@ export function registerSpans(pi, host = {}) {
   function projectionRequired(ctx) {
     return policy(ctx).pipelineEnabled && (blocked ? expected : [...state.prune.messages.blocksById.values()].some(block => !block.deactivatedByUser));
   }
-  function checkFallback(ctx, messages, recovery) {
+  function checkFallback(ctx, usage, recovery) {
     if (!projectionRequired(ctx)) return;
     const { max } = resolveContextLimits(config, state);
     const window = state.modelContextWindow;
     const limit = Math.min(max ?? Infinity, window > 0 ? window : Infinity);
-    let tokens = 0;
-    for (const message of messages) {
-      tokens += countMessageTokens(message);
-      if (tokens >= limit) throw new ProjectionFailure(recovery, blocked);
-    }
+    if (usage?.tokens >= limit) throw new ProjectionFailure(recovery, blocked);
     if (invalidProjection && ctx.hasUI) ctx.ui.notify('DCP could not verify all summaries. Unverified ranges are visible; compression and recall suspended.', 'warning');
   }
   function projectSpans(event, ctx) {
     try {
       reconcile(ctx);
       if (!policy(ctx).pipelineEnabled) return reset();
-      const usage = ctx.getContextUsage();
+      const usage = lastRequestUsage(ctx, event.messages);
       state.modelContextWindow = usage?.contextWindow || ctx.model?.contextWindow;
       latest = host.isolatesOutput ? event.messages : structuredClone(event.messages);
       const history = !blocked && prepareHistory(state, latest, ops, config, ctx.sessionManager);
       invalidProjection = !history || !!history.recovery.invalid.size;
       if (!history) {
         reset();
-        checkFallback(ctx, event.messages);
-        return host.isolatesOutput ? { messages: event.messages } : undefined;
+        checkFallback(ctx, usage);
+        const messages = cleanHistory(event.messages);
+        return host.isolatesOutput || messages !== event.messages ? { messages } : undefined;
       }
       const enabled = !invalidProjection && active(ctx);
       const strategies = invalidProjection ? undefined : runStrategies(state, config);
       const projected = readProjection(state, history, config, enabled && automaticReads() ? ops.readers() : undefined);
       const result = project(state, enabled ? injectCompressNudges(state, config, projected, usage) : projected, !invalidProjection);
-      if (invalidProjection || history.recovery.stale.size) checkFallback(ctx, result.messages, history.recovery);
+      if (invalidProjection || history.recovery.stale.size) checkFallback(ctx, usage, history.recovery);
       persist();
       bindProjection(state, ctx.sessionManager, result, config, enabled);
       if (strategies) notify(ctx, config, state, strategies);

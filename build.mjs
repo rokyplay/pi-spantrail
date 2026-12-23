@@ -37,6 +37,10 @@ export async function build({ modules = join(here, 'node_modules'), normalize, l
     } }],
   });
   const hash = createHash('sha256');
+  for (const name of ['utils/tokens.ts', 'tui/notification.ts']) {
+    if (sources.has(name)) throw new Error(`Unexpected legacy metrics module: ${name}`);
+    sources.set(name, await readFile(join(src, name), 'utf8'));
+  }
   for (const name of [...sources.keys()].sort()) hash.update(name).update('\0').update(sources.get(name)).update('\0');
   const digest = hash.digest('hex');
   if (digest !== upstreamDigest && !legacyDigests.includes(digest)) throw new Error(`Unrecognized Pi DCP source digest: ${digest}`);

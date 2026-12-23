@@ -26,7 +26,7 @@ test('stock Pi previews and compresses a completed step without changing the liv
     getAllTools: () => [{ name: 'compress' }, { name: 'recall' }, { name: 'read', sourceInfo: { source: 'builtin', path: 'builtin:read' } }],
   }, {
     getModel: () => model, isProjectTrusted: () => false, getSignal: () => controller.signal, abort: () => controller.abort(),
-    getContextUsage: () => ({ contextWindow: model.contextWindow, tokens: 1000, percent: 10 }),
+    getContextUsage: () => { throw new Error('DCP must not query inferred context usage'); },
   });
   const messages = [];
   let stamp = Date.now();
@@ -45,7 +45,8 @@ test('stock Pi previews and compresses a completed step without changing the liv
   });
   add(user('old'));
   add(call('a', 'read', { path: 'sample' }));
-  add(reply('a', 'read', [text('data'.repeat(1600))], {}));
+  const body = '中文🧭'.repeat(600);
+  add(reply('a', 'read', [text(body)], {}));
   add(assistant([text('done')]));
   add(user('live'));
   const before = structuredClone(messages);
@@ -62,15 +63,23 @@ test('stock Pi previews and compresses a completed step without changing the liv
   }
   assert.deepEqual(await runner.emitContext(messages), before);
   assert.deepEqual(errors, []);
-  await submit('preview', []);
+  const bytes = Buffer.byteLength(`read${JSON.stringify({ path: 'sample' })}${body}done`);
+  const probe = await submit('preview', []);
+  assert.ok(probe.content[0].text.includes(`${bytes} UTF-8 bytes`));
   const preview = await runner.emitContext(structuredClone(messages));
   assert.deepEqual(preview.slice(0, -1), messages.slice(0, -1));
   assert.match(preview.at(-1).content.at(-1).text, /\[DCP preview .*\n• 2–4 read\+reply\n/u);
   assert.doesNotMatch(JSON.stringify(messages), /DCP preview/u);
-  const result = await submit('commit', ['Read the sample successfully.']);
+  const result = await submit('commit', ['中文读取完成🧭。']);
   const projected = await runner.emitContext(messages);
   assert.deepEqual(errors, []);
-  assert.ok(result.details.dcpCompression.estimatedNetTokens > 0);
+  const details = result.details.dcpCompression;
+  assert.equal(details.compressedBytes, bytes);
+  assert.equal(details.summaryBytes, Buffer.byteLength(projected[1].content));
+  const commit = projected.at(-2).content[0];
+  assert.equal(details.netBytes, bytes - details.summaryBytes - Buffer.byteLength(commit.name + JSON.stringify(commit.arguments) + result.content[0].text));
+  assert.ok(details.netBytes > 0);
+  assert.doesNotMatch(JSON.stringify([probe, preview.at(-1), result]), /token|estimate|~/iu);
   assert.equal(projected[1].customType, 'dcp-history-summary');
   assert.deepEqual(projected[2], before.at(-1));
   assert.deepEqual(messages.slice(0, before.length), before);

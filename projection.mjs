@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { beginsTurn, boundaryFacts, candidates, completedBatch, compressionEstimate, conflictIndex, historySummary, recoverBlocks, stored, tools } from './units.mjs';
+import { beginsTurn, boundaryFacts, candidates, completedBatch, compressionBytes, conflictIndex, historySummary, recoverBlocks, stored, tools } from './units.mjs';
 import { foldReads, recallText, recoveryCost, validQuery } from './readbacks.mjs';
 
 const projections = new WeakMap();
@@ -7,6 +7,20 @@ const stale = 'Preview changed or expired. Nothing compressed. Stop.';
 const already = 'Already checked this work. Nothing compressed. Stop.';
 
 export { historySummary };
+
+export function cleanReceipt(text) {
+  return /\btokens?\b/iu.test(text) ? 'Historical compression result. Metrics unavailable.' : text;
+}
+
+export function lastRequestUsage(ctx, messages = ctx.sessionManager.buildSessionProjection().messages) {
+  const model = ctx.model;
+  const last = messages.findLast(message => ['assistant', 'compactionSummary', 'branchSummary'].includes(message.role));
+  if (!model || last?.role !== 'assistant' || last.provider !== model.provider || last.model !== model.id ||
+      !['stop', 'length', 'toolUse'].includes(last.stopReason)) return;
+  const tokens = last.usage?.totalTokens;
+  if (!Number.isSafeInteger(tokens) || tokens <= 0) return;
+  return { tokens, contextWindow: model.contextWindow };
+}
 
 export function resetProjection(state) {
   projections.delete(state);
@@ -219,10 +233,10 @@ function directory(history, spans, mode) {
       }
     }
     const label = [...counts].map(([key, n]) => n > 1 ? `${key}×${n}` : key).join('+');
-    if (mode !== 'range' || spans[i - 1]?.last !== span.first - 1) rows.push({ labels: [], tokens: 0 });
+    if (mode !== 'range' || spans[i - 1]?.last !== span.first - 1) rows.push({ labels: [], bytes: 0 });
     const row = rows.at(-1);
     row.labels.push(`${from + 1}${span.count > 1 ? `–${to}` : ''} ${label}`);
-    row.tokens += span.tokens;
+    row.bytes += span.bytes;
   }
   return rows;
 }
@@ -328,8 +342,8 @@ function spanCount(count) {
   return `${count} ${count === 1 ? 'span' : 'spans'}`;
 }
 
-function estimate(plan) {
-  return `${spanCount(plan.spans.length)}, ~${plan.total} tokens (~4 chars/token), ~${plan.room} available before summary text`;
+function coverage(plan) {
+  return `${spanCount(plan.spans.length)}, ${plan.count} ${plan.count === 1 ? 'message' : 'messages'}, ${plan.total} UTF-8 bytes`;
 }
 
 function cleanEcho(text, preview) {
@@ -388,12 +402,12 @@ export function bindProjection(state, manager, result, config, enabled) {
     history.stamp = { leaf: history.leaf, digest, tag };
     const rows = directory(history, spans, config.compress.mode);
     const header = `[DCP preview ${tag}, not a user request]`;
-    const substantial = rows.filter(row => row.tokens >= plan.target);
+    const substantial = rows.filter(row => row.bytes >= plan.target);
     const focus = substantial.length && substantial.length < rows.length ? new Set(substantial) : undefined;
     const instructions = `Submit once: ${focus ? `${focus.size} strings for ★ rows only (others kept), or ${rows.length} for all rows` : `${rows.length} strings, one per row`} in order (summary or \"\" to keep). Gaps protected. ` +
       (rows.length === spans.length ? 'No joins.' : `For finer control instead use ${spans.length} slots, one per | separated span; null extends a summary only within its row.`);
     const lines = rows.map(row => `${focus?.has(row) ? '★' : '•'} ${row.labels.join(' | ')}`);
-    const title = `${header} ${estimate(plan)}. Visible messages (1-based, excluding system):`;
+    const title = `${header} ${coverage(plan)}. Visible messages (1-based, excluding system):`;
     note = [title, ...lines, instructions].join('\n');
     history.preview = { spans, rows, focus, digest, labels: [note, title, header, instructions, ...lines] };
   }
@@ -421,7 +435,7 @@ function selectionsFor(history, mode, preview, summaries) {
         continue;
       }
       current.last = span.last;
-      current.visibleTokens += span.tokens;
+      current.visibleBytes += span.bytes;
       current.visibleCount += span.count;
       current.consumed.push(...span.consumed);
       continue;
@@ -429,16 +443,15 @@ function selectionsFor(history, mode, preview, summaries) {
     const summary = cleanEcho(value, preview).trim();
     current = undefined;
     if (!summary) continue;
-    current = { first: span.first, last: span.last, slot: index, summary, visibleTokens: span.tokens, visibleCount: span.count, consumed: span.consumed.slice() };
+    current = { first: span.first, last: span.last, slot: index, summary, visibleBytes: span.bytes, visibleCount: span.count, consumed: span.consumed.slice() };
     groups.push(current);
   }
-  const { countTokens } = history.ops;
   const argumentsCopy = summaries.slice();
   let before = 0;
   let after = 0;
   for (const group of groups) {
-    before += group.visibleTokens;
-    after += countTokens(historySummary(group.summary));
+    before += group.visibleBytes;
+    after += Buffer.byteLength(historySummary(group.summary));
     argumentsCopy[group.slot] = stored;
   }
   const recovery = recoveryCost(history, groups);
@@ -467,7 +480,7 @@ export function prepareCompression(state, config, getMessages, manager, callId, 
     if (!plan.spans.length) return { message: `${plan.reason} Stop.` };
     const length = history.source.length;
     history.pending = { callId, leaf, session: history.session, plan, length, digest: selectionDigest(state, config, history, plan, length) };
-    return { message: `Preview: ${estimate(plan)}. Stop if no directory follows.` };
+    return { message: `Preview: ${coverage(plan)}. Stop if no directory follows.` };
   }
   if (!preview || preview.spans.length !== summaries.length && (summaries.includes(null) ||
       preview.rows.length !== summaries.length && preview.focus?.size !== summaries.length)) return { message: 'No matching preview. Nothing compressed. Stop.' };
@@ -476,14 +489,14 @@ export function prepareCompression(state, config, getMessages, manager, callId, 
   const kept = summaries.filter(value => value === '').length;
   const skipped = [kept && `${kept} kept`, invalid && `${invalid} invalid join group(s) kept intact`].filter(Boolean).join(', ');
   const count = selected.reduce((n, item) => n + item.visibleCount, 0);
-  const { net, receipt } = compressionEstimate(history.ops, count, before, after, recovery, argumentsCopy, selected.length, skipped);
+  const { netBytes, receipt } = compressionBytes(count, before, after, recovery, argumentsCopy, selected.length, skipped);
   if (!selected.length) return { message: `Nothing compressed: ${skipped || 'no selection'}. Stop.` };
-  if (net <= 0) return { message: `Nothing compressed: no net saving (~${before} → ~${after} tokens${recovery ? `, ~${recovery} restored` : ''}, plus call and receipt). Stop.` };
+  if (netBytes <= 0) return { message: `Nothing compressed: no net saving (${before} → ${after} UTF-8 bytes${recovery ? `, ${recovery} bytes restored` : ''}, plus call and receipt). Stop.` };
   const single = mode === 'message';
   const ref = index => state.messageIds.byIndex.get(index);
-  const entries = selected.map(({ first, last, summary, consumed, visibleTokens, visibleCount }) => ({
+  const entries = selected.map(({ first, last, summary, consumed, visibleBytes, visibleCount }) => ({
     ...(single ? { messageId: ref(first) } : { startId: ref(first), endId: ref(last) }),
-    summary, consumed: consumed.sort((a, b) => a - b), visibleTokens, visibleCount,
+    summary, consumed: consumed.sort((a, b) => a - b), visibleBytes, visibleCount,
   }));
   return {
     check() {
@@ -496,7 +509,7 @@ export function prepareCompression(state, config, getMessages, manager, callId, 
           preview.digest !== selectionDigest(state, config, history, plan, length, branch)) throw new Error(stale);
       history.preview = undefined;
     },
-    net,
+    netBytes,
     receipt,
     params: { topic: 'Earlier completed work', [single ? 'targets' : 'content']: entries },
   };

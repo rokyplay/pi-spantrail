@@ -91,7 +91,7 @@ export function foldReads(state, history, config, trusted) {
       continue;
     }
     fold.observed.push([i, proof]);
-    if (proof.text.length < receipt.length + 96) {
+    if (Buffer.byteLength(proof.text) <= Buffer.byteLength(receipt)) {
       seen.delete(proof.target);
       continue;
     }
@@ -103,7 +103,7 @@ export function foldReads(state, history, config, trusted) {
     }
     if (state.prune.messages.byMessageIndex.get(i)?.activeBlockIds.length) continue;
     if (group.indices.length === 1) {
-      group.cost = ops.countTokens(group.text) - ops.countTokens(receipt);
+      group.cost = Buffer.byteLength(group.text) - Buffer.byteLength(receipt);
       groups.push(group);
     }
     group.indices.push(i);
