@@ -1,3 +1,5 @@
+import { trigger } from './units.mjs';
+
 const changes = {
   'config.ts': [
     ['  config.compress.maxContextLimit = 200000;\n  config.compress.minContextLimit = 100000;', `  config.compress.maxContextLimit = "80%";
@@ -17,7 +19,7 @@ const changes = {
     strategies: StrategiesConfigSchema,`],
   ],
   'commands/compress.ts': [
-    [/const TRIGGER =\s+"[^"\n]*";/u, 'const TRIGGER =\n  "Summarize only finished rows from the appended directory. Keep active work intact. Stop if no directory follows.";'],
+    [/const TRIGGER =\s+"[^"\n]*";/u, `const TRIGGER =\n  ${JSON.stringify(trigger)};`],
   ],
   'compress/blocks.ts': [
     ['      messagesState.blocksById.delete(blockId);', `      block.startIndex = block.endIndex = block.anchorIndex = -1;
@@ -35,7 +37,7 @@ const changes = {
       return [new RegExp(`${RegExp.escape(line)}(?:\\n${indent}if \\(selection.startIndex [^\\n]+\\n[^\\n]+\\n${indent}\\})?`, 'u'), `${line}
 ${indent}if (selection.startIndex !== ${first} || selection.endIndex !== ${last} ||
 ${indent}    JSON.stringify(selection.consumedBlockIds) !== JSON.stringify(${input}.consumed)) {
-${indent}  throw new Error("Compression boundaries changed. Nothing compressed. Stop; do not retry.");
+${indent}  throw new Error("Compression boundaries changed. Nothing compressed.");
 ${indent}}`];
     }),
     ['      compressedTokens,\n      directMessageIndices,\n      directToolIds: entry.selection.directToolIds,', `      compressedBytes: (args.content ?? args.targets)[offset].visibleBytes,
@@ -65,8 +67,8 @@ ${indent}}`];
     [/import \{ formatMessageMarker, formatMessageRef, getMessageKey \}[\s\S]*?import \{ stripHallucinationsFromString \} from "\.\/strip\.ts";/u, `import { formatMessageRef, getMessageKey } from "../utils/message-ids.ts";
 import { appendText } from "../utils/message-content.ts";`],
     [/import \{ CONTEXT_LIMIT_NUDGE, TURN_NUDGE, ITERATION_NUDGE \} from "\.\.\/prompts\/nudges\.ts";(?:\nimport \{ allowNudge \} from "spans:projection";)?/u, `import { allowNudge } from "spans:projection";
-const CONTEXT_LIMIT_NUDGE = "Space is tight. Check compress once for finished work.";
-const TURN_NUDGE = "Consider compress for substantial finished work.";
+const CONTEXT_LIMIT_NUDGE = "Space is tight. Compress finished work before continuing the task.";
+const TURN_NUDGE = "Consider compress for substantial finished work as part of the task.";
 const ITERATION_NUDGE = TURN_NUDGE;`],
     [/export function assignMessageRefs\(state: SessionState, messages: AgentMessage\[\]\): void \{[\s\S]*?for \(let i = 0; i < messages.length; i\+\+\) \{/u, `export function assignMessageRefs(state: SessionState, messages: AgentMessage[], start = 0, prefixCounters = new Map<string, number>()): void {
   if (start === 0) state.messageIds.byIndex.clear();

@@ -1,6 +1,7 @@
 import { recoveryCost } from './readbacks.mjs';
 
-export const stored = '[Stored in earlier summary]';
+export const stored = '[History: duplicate of saved summary omitted]';
+export const trigger = '/dcp:compress request: one pass over finished rows and a brief report of the result, including when none qualify.';
 export function messageBytes(message) {
   const { content } = message;
   if (typeof content === 'string') return Buffer.byteLength(content);
@@ -38,7 +39,7 @@ export function inputLabel(before, after) {
 
 export function compressionBytes(count, before, after, recovery, summaries, size, skipped = '', input) {
   const call = Buffer.byteLength('compress') + Buffer.byteLength(JSON.stringify({ summaries }));
-  const receipt = `${inputLabel(input)}Compressed ${count} ${count === 1 ? 'message' : 'messages'} into ${size} ${size === 1 ? 'summary' : 'summaries'}${skipped ? `; ${skipped}` : ''}. Stop.`;
+  const receipt = `${inputLabel(input)}Compressed ${count} ${count === 1 ? 'message' : 'messages'} into ${size} ${size === 1 ? 'summary' : 'summaries'}${skipped ? `; ${skipped}` : ''}.`;
   const netBytes = before - after - recovery - call - Buffer.byteLength(receipt);
   return { netBytes, receipt: netBytes > 0 ? receipt : undefined };
 }
@@ -225,9 +226,14 @@ export function recoverBlocks(state, messages, index, edits, ops, manager) {
   return { invalid, stale, readOnly, toolConflict };
 }
 
+export const subagentLaunches = new Set(['subagent', 'subagent_resume', 'subagent_workflow']);
+const subagentEndpoints = new Set([...subagentLaunches, 'subagent_wait']);
+const subagentManagement = new Set(['subagent_supervisor', 'subagent_agents', 'subagent_models', 'subagent_prefer', 'subagent_status', 'subagent_steer', 'subagent_stop', 'subagent_reply']);
+export const subagentTools = new Set([...subagentEndpoints, ...subagentManagement]);
+
 function managementResult(message, call) {
   if (message.role !== 'toolResult') return false;
-  if (call?.name === 'subagent_supervisor') return true;
+  if (subagentManagement.has(call?.name) || call?.name === 'subagent_workflow' && call.arguments?.validate === true) return true;
   if (call?.name !== 'subagent') return false;
   const action = call.arguments?.action;
   return !!action && action !== 'resume';
@@ -244,7 +250,7 @@ function shellMatches(details, args) {
 function portableBoundary(message, call) {
   if (managementResult(message, call)) return true;
   if (call?.name === 'interactive_shell') return shellMatches(message.details, call.arguments) && shellExit(message.details);
-  return message.role !== 'custom' && !['subagent', 'subagent_wait'].includes(call?.name) &&
+  return message.role !== 'custom' && !subagentEndpoints.has(call?.name) &&
     !call?.arguments?.async && !call?.arguments?.background && !message.details?.asyncId && !message.details?.runId &&
     !message.details?.interrupted && !message.details?.aborted && !message.details?.cancelled &&
     !['pending', 'running', 'aborted', 'cancelled', 'interrupted'].includes(message.details?.status);
@@ -290,7 +296,7 @@ function completedShellSteps(state, history) {
 
 export function boundaryFacts(message) {
   const runs = isNotice(message) ? message.details?.runs :
-    message.role === 'toolResult' && ['subagent', 'subagent_wait'].includes(message.toolName) ? message.details?.completions : undefined;
+    message.role === 'toolResult' && subagentEndpoints.has(message.toolName) ? message.details?.completions : undefined;
   if (!Array.isArray(runs)) return runs;
   return runs.map(run => ({ runId: run?.runId, status: run?.status,
     partial: !!(run?.resumeNotice || run?.partial || run?.outputPartial || run?.paused) || [run?.childRuns, run?.childOutputs].some(children => children !== undefined &&
@@ -301,7 +307,7 @@ export function boundary(message, call, open, completed = boundaryFacts(message)
   if (managementResult(message, call)) return true;
   if (childNotice(message)) return terminal.has(message.details?.outcome);
   if (!Array.isArray(completed)) return false;
-  if (call?.name === 'subagent') {
+  if (subagentLaunches.has(call?.name)) {
     const details = message.details;
     if (message.isError || ['aborted', 'cancelled', 'canceled', 'failed', 'error', 'paused', 'partial'].includes(details?.status) || details?.isError || details?.interrupted || details?.partial) return false;
     if (details?.asyncId) {
@@ -366,7 +372,7 @@ function connect(runs) {
 function archivedEndpoints(state, history, block, runs) {
   for (const i of block.effectiveMessageIndices) {
     const message = history.source[i];
-    if (!isNotice(message) && !(message.role === 'toolResult' && ['subagent', 'subagent_wait'].includes(message.toolName))) continue;
+    if (!isNotice(message) && !(message.role === 'toolResult' && subagentEndpoints.has(message.toolName))) continue;
     const details = history.ops.peek(message, 'details');
     if (history.edited.has(i) || !details) continue;
     const field = isNotice(message) ? 'runs' : 'completions';

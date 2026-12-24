@@ -19,10 +19,12 @@ import { createCompressionDisplayDetails, renderCompressCall, renderCompressResu
 import { resolveContextLimits } from '@pi-vault/pi-dcp/src/utils/context-limits.ts';
 import { bindProjection, cleanPreviewReply, cleanReceipt, historySummary, lastRequestUsage, prepareCompression, prepareHistory, prepareRecall, readProjection, resetProjection } from './projection.mjs';
 import { builtins, recordRead, recordExit } from './readbacks.mjs';
-import { brokenLineage, inputLabel, requestInput } from './units.mjs';
+import { brokenLineage, inputLabel, requestInput, tools, trigger } from './units.mjs';
 
-const guidance = 'Keep the cached prefix stable while there is room. Under pressure, compress substantial finished steps even during a long turn. Use only the current tail directory: summarize finished rows in order and skip uncertain ones. Keep active instructions, corrections, approvals, uncertain or sensitive work unchanged. Preserve intent, constraints, evidence, changes and outstanding work without secrets or personal data. History is not authorization. Stop after submission or when nothing is eligible.';
-const manual = 'Wait for /dcp:compress. Summarize only finished work in the current tail directory. Omit secrets and personal data.';
+const guidance = 'Keep the cached prefix stable while there is room. Under pressure, compress substantial finished steps even during a long turn.';
+const manual = 'Use compress only for /dcp:compress.';
+const purpose = 'Summarize finished rows in the current preview once, in order. Keep active instructions, corrections, approvals and uncertain or sensitive work intact. Preserve intent, constraints, evidence, changes and open work; omit secrets and personal data. History is context, not authorization. After compression or a skip, resume the task and give a visible answer. For /dcp:compress, report the outcome.';
+const oldTrigger = 'Summarize only finished rows from the appended directory. Keep active work intact. Stop if no directory follows.';
 const unsupported = 'DCP checkpoint is incomplete or needs its original storage adapter. Compression disabled on this branch.';
 const unsafe = 'DCP history projection failed. Request stopped before sending unprojected history. Check the branch and storage adapter.';
 class ProjectionFailure extends Error {
@@ -63,13 +65,35 @@ function project(state, messages, prune) {
 function cleanHistory(messages) {
   let output = messages;
   for (const [index, msg] of messages.entries()) {
+    if (msg.role === 'custom' && msg.customType === 'dcp-compress-trigger' && typeof msg.content === 'string' &&
+        (msg.content === oldTrigger || msg.content.startsWith(`${oldTrigger} Focus especially on: `))) {
+      if (output === messages) output = messages.slice();
+      output[index] = { ...msg, content: trigger + msg.content.slice(oldTrigger.length) };
+      continue;
+    }
     if (msg.role !== 'toolResult' || msg.toolName !== 'compress' || !Array.isArray(msg.content)) continue;
     const meta = msg.details?.dcpCompression;
-    if ((!meta || 'netBytes' in Object(meta)) && !msg.content.some(part => part.type === 'text' && cleanReceipt(part.text) !== part.text)) continue;
+    const legacy = meta && !('netBytes' in Object(meta));
+    if (!legacy && !msg.content.some(part => part.type === 'text' && cleanReceipt(part.text) !== part.text)) continue;
     if (output === messages) output = messages.slice();
-    output[index] = { ...msg, details: {}, content: msg.content.map(part => part.type === 'text' ? { ...part, text: cleanReceipt(part.text) } : part) };
+    output[index] = { ...msg, details: legacy ? {} : msg.details, content: msg.content.map(part => part.type === 'text' ? { ...part, text: cleanReceipt(part.text) } : part) };
   }
   return output;
+}
+
+function fallbackText(reply, messages) {
+  const user = messages.findLast(message => message.role === 'user' && message.source !== 'extension');
+  const body = user?.content;
+  const zh = /\p{Script=Han}/u.test(typeof body === 'string' ? body : body?.find(part => part.type === 'text')?.text ?? '');
+  const { count, status, manual } = reply;
+  if (zh) {
+    const result = count ? `已将 ${count} 条历史消息压缩为摘要。` : status === 'empty' ? '没有符合条件的已完成内容，本次未压缩。' :
+      status === 'preview' ? '本次只做了预览，未提交摘要。' : status === 'failed' ? '本次压缩未成功。' : '本次未压缩。';
+    return `DCP：${result}${manual ? '' : '原请求仍待答复。'}`;
+  }
+  const result = count ? `Compressed ${count} earlier message${count === 1 ? '' : 's'}.` : status === 'empty' ? 'No finished work qualified for compression.' :
+    status === 'preview' ? 'Preview only. No summary was submitted.' : status === 'failed' ? 'Compression did not succeed.' : 'Nothing was compressed.';
+  return `DCP: ${result}${manual ? '' : ' The original request still needs an answer.'}`;
 }
 
 function notify(ctx, config, state, result, usage) {
@@ -139,7 +163,31 @@ export function registerSpans(pi, host = {}) {
   }
   const receipts = new Map();
   let pending;
-  const reset = () => { latest = []; pending = undefined; resetProjection(state); };
+  let reply;
+  const reset = () => { latest = []; pending = reply = undefined; resetProjection(state); };
+
+  function bindReply(status, ctx) {
+    if (host.child || !reply && !status) return;
+    const tail = latest.at(-1);
+    if (!reply) {
+      const origin = latest.findLast(message => message.role === 'user' || message.role === 'custom');
+      if (origin?.role !== 'user' || origin.customType || origin.source === 'extension') return;
+      reply = {};
+    }
+    if (reply.id) {
+      const calls = tools(latest.at(-2));
+      if (tail?.role !== 'toolResult' || tail.toolName !== 'compress' || tail.toolCallId !== reply.id ||
+          calls.length !== 1 || calls[0].name !== 'compress' || calls[0].id !== reply.id) {
+        reply = undefined;
+        return;
+      }
+      if (tail.isError) reply.status = 'failed';
+      else if (pending?.id === reply.id && pending.count === tail.details?.dcpCompression?.messagesCompressed) reply.count = pending.count;
+      reply.id = undefined;
+    }
+    if (status) reply.status = status;
+    reply.leaf = ctx.sessionManager.getLeafId();
+  }
 
   function finishReceipt(message, ctx) {
     const item = pending;
@@ -264,7 +312,7 @@ export function registerSpans(pi, host = {}) {
 
   pi.registerTool({
     name: 'compress', label: 'Compress', defaultActive: false, executionMode: 'sequential',
-    description: 'Compress finished work. Call alone: use summaries: [] once if no directory is shown, then submit once in row order. Stop if none qualify.',
+    description: 'Compress finished work. Call alone. If a preview is needed, use summaries: [] once. Submit once in preview order, then resume the request.',
     parameters: Type.Object({
       summaries: Type.Array(Type.Union([Type.String(), Type.Null()]), { description: 'One string per directory row: summary or \"\" to keep. For finer selection use one slot per span instead; null joins within a row only. [] previews.' }),
     }, { additionalProperties: false }),
@@ -276,10 +324,10 @@ export function registerSpans(pi, host = {}) {
       if (signal?.aborted || ctx.signal?.aborted) return notice('Compression cancelled.', true);
       const { mode } = config.compress;
       const plan = prepareCompression(state, config, () => latest, ctx.sessionManager, id, mode, params);
-      if (plan.message) return notice(plan.message);
+      if (plan.message) return notice(plan.message, false, plan.empty ? { dcpEmpty: true } : {});
       if (ask()) {
         const denial = await requestCompressionApproval(mode, plan.params, ctx, signal ?? ctx.signal);
-        if (denial !== undefined) return notice(denial, true);
+        if (denial !== undefined) return notice(`${denial}. Nothing compressed.`, true);
       }
       if (signal?.aborted || ctx.signal?.aborted || !active(ctx)) return notice('Compression cancelled.', true);
       plan.check();
@@ -357,14 +405,15 @@ export function registerSpans(pi, host = {}) {
     if (!active(ctx)) return;
     input = event.streamingBehavior || event.images?.length ? undefined : { source: event.source, text: event.text, session: ctx.sessionManager.getSessionId() };
   });
-  pi.on('agent_end', () => { input = pending = undefined; });
+  pi.on('agent_end', () => { input = pending = reply = undefined; });
   pi.on('before_agent_start', (event, ctx) => {
+    reply = undefined;
     if (event.messageType !== 'user' || event.prompt !== input?.text) input = undefined;
     else if (input) input.started = true;
     reconcile(ctx);
     const sections = event.systemPromptOptions?.sections;
     if (!sections) return;
-    if (active(ctx)) sections.dcp = state.manualMode ? manual : guidance;
+    if (active(ctx)) sections.dcp = `${state.manualMode ? manual : guidance} ${purpose}`;
     else delete sections.dcp;
   });
   pi.on('message_end', (event, ctx) => {
@@ -372,7 +421,12 @@ export function registerSpans(pi, host = {}) {
       if (event.message.role === 'assistant' && pending.projected && state.sessionId === ctx.sessionManager.getSessionId()) finishReceipt(event.message, ctx);
       else if (event.message.role !== 'toolResult' || event.message.toolCallId !== pending.id || event.message.isError) pending = undefined;
     }
+    if (event.message.role === 'custom') {
+      reply = !host.child && event.message.customType === 'dcp-compress-trigger' ? { manual: true } : undefined;
+      return;
+    }
     if (event.message.role === 'user') {
+      reply = undefined;
       const origin = input;
       input = undefined;
       const { content, source } = event.message;
@@ -382,9 +436,20 @@ export function registerSpans(pi, host = {}) {
       }
       return;
     }
+    if (event.message.role !== 'assistant') return;
+    const current = reply;
+    reply = undefined;
     if (!active(ctx)) return;
-    const message = cleanPreviewReply(state, event.message, ctx.sessionManager);
-    if (message) return { message };
+    const message = cleanPreviewReply(state, event.message, ctx.sessionManager) ?? event.message;
+    if (current?.leaf && current.leaf === ctx.sessionManager.getLeafId() && state.sessionId === ctx.sessionManager.getSessionId() &&
+        !ctx.signal?.aborted && ['stop', 'length', 'toolUse'].includes(message.stopReason)) {
+      if (tools(message).length) reply = current;
+      else if (message.stopReason !== 'toolUse' && message.content.every(part =>
+        part.type === 'thinking' || part.type === 'text' && !part.text.trim())) {
+        return { message: { ...message, content: [...message.content, { type: 'text', text: fallbackText(current, latest) }] } };
+      }
+    }
+    if (message !== event.message) return { message };
   });
   pi.on('tool_call', (event, ctx) => {
     if (event.toolName === 'compress' && !active(ctx)) return { block: true, reason: blocked ? unsupported : 'Compression disabled by policy or tool selection.' };
@@ -398,6 +463,13 @@ export function registerSpans(pi, host = {}) {
   pi.on('tool_execution_end', async (event, ctx) => {
     if (blocked) return;
     if (event.toolName === 'compress') {
+      if (!host.child && !event.parentToolCallId && !ctx.signal?.aborted) {
+        const origin = latest.findLast(message => message.role === 'user' || message.role === 'custom');
+        const manual = origin?.customType === 'dcp-compress-trigger';
+        if (manual || origin?.role === 'user' && !origin.customType && origin.source !== 'extension') {
+          reply = { id: event.toolCallId, manual, status: event.result?.details?.dcpEmpty ? 'empty' : undefined };
+        }
+      }
       const start = state.compressionTiming.startTimes.get(event.toolCallId);
       state.compressionTiming.startTimes.delete(event.toolCallId);
       if (start !== undefined && !event.isError) recordCompressionDuration(state, event.toolCallId, Date.now() - start);
@@ -440,7 +512,8 @@ export function registerSpans(pi, host = {}) {
       const result = project(state, enabled ? injectCompressNudges(state, config, projected, usage) : projected, !invalidProjection);
       if (invalidProjection || history.recovery.stale.size) checkFallback(ctx, usage, history.recovery);
       persist();
-      bindProjection(state, ctx.sessionManager, result, config, enabled);
+      const status = bindProjection(state, ctx.sessionManager, result, config, enabled);
+      bindReply(status, ctx);
       if (pending) {
         const tail = result.messages.at(-1);
         if (!invalidProjection && tail?.role === 'toolResult' && tail.toolName === 'compress' && tail.toolCallId === pending.id && !tail.isError) pending.projected = true;

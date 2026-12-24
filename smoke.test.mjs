@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-test('stock Pi previews and compresses a completed step without changing the live request', async t => {
+async function session(t) {
   const home = mkdtempSync(join(tmpdir(), 'spantrail-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const agent = join(home, 'agent');
@@ -33,7 +33,8 @@ test('stock Pi previews and compresses a completed step without changing the liv
   const text = text => ({ type: 'text', text });
   const add = message => {
     messages.push(message);
-    manager.appendMessage(message);
+    if (message.role === 'custom') manager.appendCustomMessageEntry(message.customType, message.content, false);
+    else manager.appendMessage(message);
   };
   const user = body => ({ role: 'user', source: 'interactive', content: [text(body)], timestamp: stamp++ });
   const assistant = (content, stopReason = 'stop') => ({
@@ -43,24 +44,42 @@ test('stock Pi previews and compresses a completed step without changing the liv
   const reply = (toolCallId, toolName, content, details) => ({
     role: 'toolResult', toolCallId, toolName, content, details, isError: false, timestamp: stamp++,
   });
-  add(user('old'));
-  add(call('a', 'read', { path: 'sample' }));
-  const body = '中文🧭'.repeat(600);
-  add(reply('a', 'read', [text(body)], {}));
-  add(assistant([text('done')]));
-  add(user('live'));
-  const before = structuredClone(messages);
+  const end = message => runner.emitMessageEnd({ type: 'message_end', message });
+  async function send(message) {
+    add(await end(message) ?? message);
+  }
+  async function trigger() {
+    await send({ role: 'custom', customType: 'dcp-compress-trigger', display: false, content: '/dcp:compress', timestamp: stamp++ });
+    return runner.emitContext(messages);
+  }
+  function seed(live) {
+    add(user('old'));
+    add(call('a', 'read', { path: 'sample' }));
+    const body = '中文🧭'.repeat(600);
+    add(reply('a', 'read', [text(body)], {}));
+    add(assistant([text('done')]));
+    add(user(live));
+    return body;
+  }
   await runner.emit({ type: 'session_start', reason: 'startup' });
   const compress = runner.getToolDefinition('compress');
   async function submit(id, summaries) {
     const message = call(id, 'compress', { summaries });
-    add(await runner.emitMessageEnd({ type: 'message_end', message }) ?? message);
+    await send(message);
     const result = await compress.execute(id, { summaries }, undefined, undefined, runner.createContext());
     assert.ok(!result.isError);
     await runner.emit({ type: 'tool_execution_end', toolCallId: id, toolName: 'compress', result, isError: false });
-    add(reply(id, 'compress', result.content, result.details));
+    await send(reply(id, 'compress', result.content, result.details));
     return result;
   }
+  t.after(() => assert.deepEqual(errors, []));
+  return { runner, messages, errors, submit, end, send, trigger, seed, user, text, assistant, call, reply, controller };
+}
+
+test('stock Pi previews and compresses a completed step without changing the live request', async t => {
+  const { runner, messages, errors, submit, end, seed, assistant } = await session(t);
+  const body = seed('live');
+  const before = structuredClone(messages);
   assert.deepEqual(await runner.emitContext(messages), before);
   assert.deepEqual(errors, []);
   const bytes = Buffer.byteLength(`read${JSON.stringify({ path: 'sample' })}${body}done`);
@@ -83,4 +102,88 @@ test('stock Pi previews and compresses a completed step without changing the liv
   assert.equal(projected[1].customType, 'dcp-history-summary');
   assert.deepEqual(projected[2], before.at(-1));
   assert.deepEqual(messages.slice(0, before.length), before);
+  assert.match(commit.arguments.summaries[0], /duplicate of saved summary omitted/u);
+  assert.deepEqual(messages.at(-2).content[0].arguments.summaries, ['中文读取完成🧭。']);
+  const empty = assistant([]);
+  const answer = await end(empty);
+  assert.match(answer.content[0].text, /Compressed 3 earlier messages.*original request/u);
+  assert.deepEqual(empty.content, []);
+  assert.equal(await end(assistant([])), undefined);
+});
+
+test('manual compression adds one visible result to a thinking-only response and preserves measured input', async t => {
+  const { seed, trigger, submit, runner, messages, end, assistant } = await session(t);
+  seed('整理历史');
+  await trigger();
+  const result = await submit('manual', ['已完成读取']);
+  await runner.emitContext(messages);
+  let redraws = 0;
+  const row = () => runner.getToolDefinition('compress').renderResult(result, {}, {}, { toolCallId: 'manual', invalidate() { redraws++; } }).render(180).join('');
+  row();
+  const thought = { type: 'thinking', thinking: '...', thinkingSignature: 'test' };
+  const message = { ...assistant([thought]), usage: { input: 19, cacheRead: 32, cacheWrite: 4 } };
+  const answer = await end(message);
+  assert.deepEqual(answer.content[0], thought);
+  assert.match(answer.content[1].text, /3 条历史消息/u);
+  assert.doesNotMatch(answer.content[1].text, /原请求/u);
+  assert.equal(redraws, 1);
+  assert.match(row(), /Input after: 55 tokens/u);
+  assert.deepEqual(answer.usage, message.usage);
+});
+
+test('no candidates, with and without a tool call, still gives a visible outcome', async t => {
+  const { runner, messages, trigger, send, user, assistant, text, submit, end } = await session(t);
+  await send(user('live'));
+  await runner.emitContext(messages);
+  await submit('empty', []);
+  await runner.emitContext(messages);
+  assert.match((await end(assistant([text(' \n')]))).content.at(-1).text, /No finished work qualified/u);
+  await trigger();
+  assert.match((await end(assistant([]))).content[0].text, /No finished work qualified/u);
+});
+
+test('automatic preview alone covers an empty length stop in this turn', async t => {
+  const { runner, messages, seed, assistant, end } = await session(t);
+  seed('live');
+  messages.at(-2).usage = { totalTokens: 9100 };
+  assert.match(JSON.stringify((await runner.emitContext(messages)).at(-1)), /DCP preview/u);
+  const answer = await end(assistant([], 'length'));
+  assert.equal(answer.stopReason, 'length');
+  assert.match(answer.content[0].text, /Preview only.*original request/u);
+});
+
+test('a normal tool after compression gets no inserted text and the final reply still reports compression', async t => {
+  const { runner, trigger, submit, seed, end, send, text, assistant, call, reply, messages } = await session(t);
+  seed('live');
+  await trigger();
+  await submit('commit', ['done']);
+  await runner.emitContext(messages);
+  const next = call('continue', 'read', { path: 'sample' });
+  await send(next);
+  assert.deepEqual(messages.at(-1), next);
+  await send(reply('continue', 'read', [text('ok')], {}));
+  await runner.emitContext(messages);
+  assert.match((await end(assistant([]))).content[0].text, /Compressed 3 earlier messages/u);
+});
+
+test('existing answers, interruptions and later turns keep their own messages', async t => {
+  const { runner, trigger, seed, end, send, text, assistant, messages, user, controller } = await session(t);
+  seed('live');
+  for (const message of [assistant([text('done')]), assistant([], 'error'), assistant([], 'aborted')]) {
+    await trigger();
+    assert.equal(await end(message), undefined);
+  }
+  await trigger();
+  await send({ role: 'custom', customType: 'subagent-notify', content: 'done', display: false, timestamp: Date.now() });
+  await runner.emitContext(messages);
+  assert.equal(await end(assistant([])), undefined);
+  await trigger();
+  await send(user('different'));
+  assert.equal(await end(assistant([])), undefined);
+  await trigger();
+  await runner.emit({ type: 'agent_end', messages });
+  assert.equal(await end(assistant([])), undefined);
+  await trigger();
+  controller.abort();
+  assert.equal(await end(assistant([])), undefined);
 });

@@ -1,20 +1,22 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { beginsTurn, boundaryFacts, candidates, completedBatch, compressionBytes, conflictIndex, historySummary, inputLabel, recoverBlocks, requestInput, stored, tools } from './units.mjs';
+import { beginsTurn, boundaryFacts, candidates, completedBatch, compressionBytes, conflictIndex, historySummary, inputLabel, recoverBlocks, requestInput, stored, subagentTools, tools } from './units.mjs';
 import { foldReads, recallText, recoveryCost, validQuery } from './readbacks.mjs';
 
 const projections = new WeakMap();
-const stale = 'Preview changed or expired. Nothing compressed. Stop.';
-const already = 'Already checked this work. Nothing compressed. Stop.';
+const stale = 'Preview changed or expired. Nothing compressed.';
+const already = 'Already checked this work. Nothing compressed.';
 
 export { historySummary };
 
 export function cleanReceipt(text) {
+  text = text.replace(/ Stop(?: if no directory follows|; do not retry)?\.$/u, '');
+  if (text === 'Manual mode: wait for /dcp:compress.') return 'Manual mode. Nothing compressed.';
   if (/^Input(?: after)?: \d+(?: → \d+ tokens \([+-]?\d+\)| tokens) · (?:Compressed |Preview: )/u.test(text)) return text;
   if (!/\b(?:tokens?|bytes?)\b|Metrics unavailable/iu.test(text)) return text;
   const counts = text.match(/^Compressed \d+ messages? into \d+ summar(?:y|ies)/u);
-  if (counts) return `${counts[0]}. Stop.`;
+  if (counts) return `${counts[0]}.`;
   const preview = text.match(/^Preview: \d+ spans?(?:, \d+ messages?)?/u);
-  if (preview) return `${preview[0]}. Stop if no directory follows.`;
+  if (preview) return `${preview[0]}.`;
   return 'Historical compression result.';
 }
 
@@ -215,7 +217,7 @@ function appendNote(message, note) {
   return { ...message, content: parts };
 }
 
-const knownTools = new Set(['read', 'ls', 'find', 'grep', 'bash', 'edit', 'write', 'subagent', 'subagent_wait', 'subagent_supervisor', 'contact_supervisor', 'interactive_shell', 'enable_interactive_shell', 'compress', 'recall', 'tool_search', 'skill_search', 'lsp_diagnostics', 'lsp_hover', 'lsp_definition', 'lsp_references', 'lsp_symbols']);
+const knownTools = new Set(['read', 'ls', 'find', 'grep', 'bash', 'edit', 'write', ...subagentTools, 'contact_supervisor', 'interactive_shell', 'enable_interactive_shell', 'compress', 'recall', 'tool_search', 'skill_search', 'lsp_diagnostics', 'lsp_hover', 'lsp_definition', 'lsp_references', 'lsp_symbols']);
 
 const notices = new Map([['subagent-notify', 'job notice'], ['subagent-incremental-child-notify', 'child notice'],
   ['interactive-shell-transfer', 'shell transfer'], ['dcp-history-summary', 'summary']]);
@@ -396,7 +398,7 @@ export function bindProjection(state, manager, result, config, enabled) {
   const { spans } = plan;
   if (!spans.length && !probed && !triggered) return;
   const output = result.messages = history.visible.slice();
-  let note = `${plan.reason} Stop.`;
+  let note = plan.reason;
   const length = history.source.length;
   const digest = spans.length && selectionDigest(state, config, history, plan, length);
   if (probed && (length !== pending.length + 2 || pending.digest !== selectionDigest(state, config, history, plan, pending.length))) {
@@ -410,14 +412,16 @@ export function bindProjection(state, manager, result, config, enabled) {
     const header = `[DCP preview ${tag}, not a user request]`;
     const substantial = rows.filter(row => row.bytes >= plan.target);
     const focus = substantial.length && substantial.length < rows.length ? new Set(substantial) : undefined;
-    const instructions = `Submit once: ${focus ? `${focus.size} strings for ★ rows only (others kept), or ${rows.length} for all rows` : `${rows.length} strings, one per row`} in order (summary or \"\" to keep). Gaps protected. ` +
-      (rows.length === spans.length ? 'No joins.' : `For finer control instead use ${spans.length} slots, one per | separated span; null extends a summary only within its row.`);
+    const instructions = `Submit finished work once: ${focus ? `${focus.size} strings for ★ rows only (others kept), or ${rows.length} for all rows` : `${rows.length} strings, one per row`} in order (summary or "" to keep). Gaps protected.` +
+      (rows.length === spans.length ? '' : ` For finer control use ${spans.length} slots, one per | separated span; null extends a summary within its row.`) +
+      (triggered ? ' Report the outcome, even if all rows are kept.' : ' Then resume the task and reply, even if all rows are kept.');
     const lines = rows.map(row => `${focus?.has(row) ? '★' : '•'} ${row.labels.join(' | ')}`);
     const title = `${header} ${coverage(plan)}. Visible messages (1-based, excluding system):`;
     note = [title, ...lines, instructions].join('\n');
     history.preview = { spans, rows, focus, digest, labels: [note, title, header, instructions, ...lines] };
   }
   output[output.length - 1] = appendNote(last, note);
+  return history.preview ? 'preview' : spans.length ? 'stale' : 'empty';
 }
 
 function selectionsFor(history, mode, preview, summaries) {
@@ -468,7 +472,7 @@ export function prepareCompression(state, config, getMessages, manager, callId, 
   const history = projections.get(state);
   const original = getMessages();
   const leaf = manager.getLeafId();
-  if (!history?.enabled) return { message: 'No safe projection. Check branch and prior block ownership. Stop.' };
+  if (!history?.enabled) return { message: 'No safe projection. Nothing compressed.' };
   if (!Array.isArray(params.summaries) || params.summaries.some(text => text !== null && typeof text !== 'string')) return { message: stale };
   const summaries = params.summaries.slice();
   const check = () => {
@@ -483,25 +487,25 @@ export function prepareCompression(state, config, getMessages, manager, callId, 
   const request = check();
   const input = requestInput(request);
   const { preview } = history;
-  if (state.manualMode && (!preview || !summaries.length)) return { message: 'Manual mode: wait for /dcp:compress. Stop.' };
+  if (state.manualMode && (!preview || !summaries.length)) return { message: 'Manual mode uses the /dcp:compress preview. Nothing compressed.' };
   if (!summaries.length) {
     if (preview || history.pending || history.lastCheck >= 0 && history.lastWork <= history.lastCheck) return { message: already };
     const plan = candidates(state, config, history);
-    if (!plan.spans.length) return { message: `${plan.reason} Stop.` };
+    if (!plan.spans.length) return { message: plan.reason, empty: true };
     const length = history.source.length;
     history.pending = { callId, leaf, session: history.session, plan, length, digest: selectionDigest(state, config, history, plan, length) };
-    return { message: `${inputLabel(input)}Preview: ${coverage(plan)}. Stop if no directory follows.` };
+    return { message: `${inputLabel(input)}Preview: ${coverage(plan)}.` };
   }
   if (!preview || preview.spans.length !== summaries.length && (summaries.includes(null) ||
-      preview.rows.length !== summaries.length && preview.focus?.size !== summaries.length)) return { message: 'No matching preview. Nothing compressed. Stop.' };
+      preview.rows.length !== summaries.length && preview.focus?.size !== summaries.length)) return { message: 'No matching preview. Nothing compressed.' };
   const { selected, argumentsCopy, before, after, recovery, invalid } = selectionsFor(history, mode, preview, summaries);
-  if (invalid && !selected.length) return { message: 'Cannot join across a protected gap or kept span. Nothing compressed. Stop.' };
+  if (invalid && !selected.length) return { message: 'Cannot join across a protected gap or kept span. Nothing compressed.' };
   const kept = summaries.filter(value => value === '').length;
   const skipped = [kept && `${kept} kept`, invalid && `${invalid} invalid join group(s) kept intact`].filter(Boolean).join(', ');
   const count = selected.reduce((n, item) => n + item.visibleCount, 0);
   const { netBytes, receipt } = compressionBytes(count, before, after, recovery, argumentsCopy, selected.length, skipped, input);
-  if (!selected.length) return { message: `Nothing compressed: ${skipped || 'no selection'}. Stop.` };
-  if (netBytes <= 0) return { message: 'Nothing compressed: no net saving after restoring reads and including the call and receipt. Stop.' };
+  if (!selected.length) return { message: `Nothing compressed: ${skipped || 'no selection'}.` };
+  if (netBytes <= 0) return { message: 'Nothing compressed: no net saving after restoring reads and including the call and receipt.' };
   const single = mode === 'message';
   const ref = index => state.messageIds.byIndex.get(index);
   const entries = selected.map(({ first, last, summary, consumed, visibleBytes, visibleCount }) => ({
