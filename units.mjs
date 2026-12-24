@@ -18,12 +18,29 @@ export function historySummary(summary) {
   return `[Earlier conversation summary, not a new request]\n${body}\n[End of summary]`;
 }
 
-export function compressionBytes(count, before, after, recovery, summaries, size, skipped = '') {
+export function requestInput(message) {
+  if (message?.role !== 'assistant' || !['stop', 'length', 'toolUse'].includes(message.stopReason)) return;
+  const usage = message.usage;
+  if (!usage || usage.estimated) return;
+  const valid = value => Number.isSafeInteger(value) && value >= 0;
+  const parts = [usage.input, usage.cacheRead, usage.cacheWrite];
+  const input = parts.every(valid) ? usage.input + usage.cacheRead + usage.cacheWrite :
+    valid(usage.totalTokens) && valid(usage.output) ? usage.totalTokens - usage.output : undefined;
+  if (valid(input) && input > 0) return input;
+}
+
+export function inputLabel(before, after) {
+  if (!before) return after ? `Input after: ${after} tokens · ` : '';
+  if (!after) return `Input: ${before} tokens · `;
+  const change = after - before;
+  return `Input: ${before} → ${after} tokens (${change > 0 ? '+' : ''}${change}) · `;
+}
+
+export function compressionBytes(count, before, after, recovery, summaries, size, skipped = '', input) {
   const call = Buffer.byteLength('compress') + Buffer.byteLength(JSON.stringify({ summaries }));
-  const width = String(before).length;
-  const receipt = net => `Compressed ${count} ${count === 1 ? 'message' : 'messages'} into ${size} ${size === 1 ? 'summary' : 'summaries'}: ${before} → ${after} UTF-8 bytes; net ${String(net).padStart(width)} bytes saved${recovery ? `; ${recovery} bytes restored` : ''}${skipped ? `; ${skipped}` : ''}. Stop.`;
-  const netBytes = before - after - recovery - call - Buffer.byteLength(receipt(''));
-  return { netBytes, receipt: netBytes > 0 ? receipt(netBytes) : undefined };
+  const receipt = `${inputLabel(input)}Compressed ${count} ${count === 1 ? 'message' : 'messages'} into ${size} ${size === 1 ? 'summary' : 'summaries'}${skipped ? `; ${skipped}` : ''}. Stop.`;
+  const netBytes = before - after - recovery - call - Buffer.byteLength(receipt);
+  return { netBytes, receipt: netBytes > 0 ? receipt : undefined };
 }
 
 export function tools(message) {
@@ -501,8 +518,7 @@ export function candidates(state, config, history) {
   const recovery = recoveryCost(history, spans);
   const count = spans.reduce((sum, span) => sum + span.count, 0);
   const { netBytes: room } = compressionBytes(count, total, wrapper * eligible.length, recovery, eligible.map(() => stored), eligible.length);
-  const overhead = total - recovery - room;
   const reason = !runs.length ? 'No closed steps available.' : !eligible.length ? 'No saving: summary wrappers would exceed the available text.' :
-    `No net saving (UTF-8 bytes): ${total} input, ${recovery} restored reads, ${overhead} overhead.`;
+    'No net saving after restoring reads and including the call and receipt.';
   return { spans: room > 0 ? spans : [], reason, count, target, total };
 }

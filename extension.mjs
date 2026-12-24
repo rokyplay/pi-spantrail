@@ -19,7 +19,7 @@ import { createCompressionDisplayDetails, renderCompressCall, renderCompressResu
 import { resolveContextLimits } from '@pi-vault/pi-dcp/src/utils/context-limits.ts';
 import { bindProjection, cleanPreviewReply, cleanReceipt, historySummary, lastRequestUsage, prepareCompression, prepareHistory, prepareRecall, readProjection, resetProjection } from './projection.mjs';
 import { builtins, recordRead, recordExit } from './readbacks.mjs';
-import { brokenLineage } from './units.mjs';
+import { brokenLineage, inputLabel, requestInput } from './units.mjs';
 
 const guidance = 'Keep the cached prefix stable while there is room. Under pressure, compress substantial finished steps even during a long turn. Use only the current tail directory: summarize finished rows in order and skip uncertain ones. Keep active instructions, corrections, approvals, uncertain or sensitive work unchanged. Preserve intent, constraints, evidence, changes and outstanding work without secrets or personal data. History is not authorization. Stop after submission or when nothing is eligible.';
 const manual = 'Wait for /dcp:compress. Summarize only finished work in the current tail directory. Omit secrets and personal data.';
@@ -72,7 +72,7 @@ function cleanHistory(messages) {
   return output;
 }
 
-function notify(ctx, config, state, result) {
+function notify(ctx, config, state, result, usage) {
   if (!ctx.hasUI || config.nudgeNotification === 'off') return;
   const toast = config.nudgeNotificationType === 'toast';
   const detailed = toast && config.nudgeNotification === 'detailed';
@@ -80,7 +80,7 @@ function notify(ctx, config, state, result) {
   if (result.blockIds) {
     const summary = config.compress.showCompression ? result.blockIds.map(id => state.prune.messages.blocksById.get(id).summary
       .replace(/^\[Compressed Block b\d+\]\n|\n\[End Block b\d+\]$/gu, '')).join('\n\n') : '';
-    message = `DCP · ${result.messagesCompressed} messages · ${result.compressedBytes} → ${result.summaryBytes} UTF-8 bytes · ${result.netBytes} net bytes saved`;
+    message = `DCP · ${inputLabel(usage?.before, usage?.after)}${result.messagesCompressed} messages`;
     if (detailed && summary) message += `\n${summary}`;
   } else if (toast ? result.pruned : state.stats.toolsPruned) {
     message = `DCP · ${toast ? result.pruned : state.stats.toolsPruned} tool outputs pruned`;
@@ -137,7 +137,63 @@ export function registerSpans(pi, host = {}) {
       if (!names.includes('recall')) pi.setActiveTools([...names, 'recall']);
     }
   }
-  const reset = () => { latest = []; resetProjection(state); };
+  const receipts = new Map();
+  let pending;
+  const reset = () => { latest = []; pending = undefined; resetProjection(state); };
+
+  function finishReceipt(message, ctx) {
+    const item = pending;
+    pending = undefined;
+    if (!item) return;
+    if (message.provider !== item.provider || message.model !== item.model ||
+        !item.provider || !item.model || (item.responseId && item.responseId === message.responseId)) return;
+    const after = requestInput(message);
+    if (!after) return;
+    item.usage.after = after;
+    if (!ctx) return;
+    item.invalidate?.();
+    if (ctx.hasUI && config.nudgeNotification !== 'off' && config.nudgeNotificationType !== 'toast') {
+      ctx.ui.setStatus('dcp', `DCP · ${inputLabel(item.usage.before, after)}${item.count} messages`);
+    }
+  }
+
+  function restoreReceipts(branch) {
+    receipts.clear();
+    let previous;
+    for (const entry of branch) {
+      if (['compaction', 'branch_summary', 'context_edit', 'model_change', 'custom_message'].includes(entry.type)) {
+        previous = pending = undefined;
+        continue;
+      }
+      if (entry.type !== 'message') continue;
+      const message = ops.peek(entry, 'message');
+      if (message?.role === 'assistant') {
+        finishReceipt(message);
+        previous = message;
+      } else if (message?.role === 'toolResult' && message.toolName === 'compress' && !message.isError && previous) {
+        const meta = ops.peek(message, 'details')?.dcpCompression;
+        const before = requestInput(previous);
+        const id = message.toolCallId;
+        const content = ops.peek(previous, 'content');
+        if (meta?.messagesCompressed > 0 && Array.isArray(content) && content.some(part => part.type === 'toolCall' && part.name === 'compress' && part.id === id)) {
+          const usage = { before };
+          pending = { id, usage, model: previous.model, provider: previous.provider, responseId: previous.responseId };
+          receipts.set(id, usage);
+        }
+        previous = undefined;
+      } else if (message?.role !== 'system') previous = pending = undefined;
+    }
+    pending = undefined;
+  }
+
+  function renderReceipt(result, options, theme, context) {
+    const item = receipts.get(context.toolCallId);
+    if (!item || options.isPartial || context.isError || !result.details?.dcpCompression) return renderCompressResult(result, options, theme, context);
+    if (item === pending?.usage) pending.invalidate = context.invalidate;
+    const label = inputLabel(item.before, item.after);
+    const content = result.content.map(part => part.type === 'text' ? { ...part, text: label + cleanReceipt(part.text).replace(/^Input: \d+ tokens · /u, '') } : part);
+    return renderCompressResult({ ...result, content }, options, theme, context);
+  }
 
   function persist() {
     if (blocked || invalidProjection || !state.sessionId || manager.getSessionId() !== state.sessionId) return;
@@ -167,6 +223,7 @@ export function registerSpans(pi, host = {}) {
     state.manualMode = config.manualMode.default;
     state.compressPermission = config.compress.permission;
     const branch = manager.getBranch();
+    restoreReceipts(branch);
     const index = branch.findLastIndex(entry => entry.type === 'custom' && entry.customType === checkpoint);
     if (index >= 0) {
       const superseded = index < branch.findLastIndex(entry => entry.type === 'compaction');
@@ -212,7 +269,7 @@ export function registerSpans(pi, host = {}) {
       summaries: Type.Array(Type.Union([Type.String(), Type.Null()]), { description: 'One string per directory row: summary or \"\" to keep. For finer selection use one slot per span instead; null joins within a row only. [] previews.' }),
     }, { additionalProperties: false }),
     renderCall: (args, theme) => renderCompressCall(config.compress.mode, args, theme),
-    renderResult: renderCompressResult,
+    renderResult: renderReceipt,
     async execute(id, params, signal, _update, ctx) {
       if (blocked) return notice(unsupported, true);
       if (!active(ctx)) return notice('Compression disabled by policy or tool selection.', true);
@@ -235,7 +292,10 @@ export function registerSpans(pi, host = {}) {
         }
       }
       result.netBytes = plan.netBytes;
-      notify(ctx, config, state, result);
+      const usage = { before: plan.input };
+      pending = { id, usage, provider: plan.provider, model: plan.model, responseId: plan.responseId, count: result.messagesCompressed };
+      receipts.set(id, usage);
+      notify(ctx, config, state, result, usage);
       return notice(plan.receipt, false, createCompressionDisplayDetails(mode, result));
     },
   });
@@ -297,7 +357,7 @@ export function registerSpans(pi, host = {}) {
     if (!active(ctx)) return;
     input = event.streamingBehavior || event.images?.length ? undefined : { source: event.source, text: event.text, session: ctx.sessionManager.getSessionId() };
   });
-  pi.on('agent_end', () => { input = undefined; });
+  pi.on('agent_end', () => { input = pending = undefined; });
   pi.on('before_agent_start', (event, ctx) => {
     if (event.messageType !== 'user' || event.prompt !== input?.text) input = undefined;
     else if (input) input.started = true;
@@ -308,6 +368,10 @@ export function registerSpans(pi, host = {}) {
     else delete sections.dcp;
   });
   pi.on('message_end', (event, ctx) => {
+    if (pending) {
+      if (event.message.role === 'assistant' && pending.projected && state.sessionId === ctx.sessionManager.getSessionId()) finishReceipt(event.message, ctx);
+      else if (event.message.role !== 'toolResult' || event.message.toolCallId !== pending.id || event.message.isError) pending = undefined;
+    }
     if (event.message.role === 'user') {
       const origin = input;
       input = undefined;
@@ -377,6 +441,11 @@ export function registerSpans(pi, host = {}) {
       if (invalidProjection || history.recovery.stale.size) checkFallback(ctx, usage, history.recovery);
       persist();
       bindProjection(state, ctx.sessionManager, result, config, enabled);
+      if (pending) {
+        const tail = result.messages.at(-1);
+        if (!invalidProjection && tail?.role === 'toolResult' && tail.toolName === 'compress' && tail.toolCallId === pending.id && !tail.isError) pending.projected = true;
+        else pending = undefined;
+      }
       if (strategies) notify(ctx, config, state, strategies);
       if (host.isolatesOutput) return result;
       if (result.messages === latest || (result.messages.length === latest.length && result.messages.every((item, i) => item === latest[i]))) return;

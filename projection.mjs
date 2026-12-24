@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { beginsTurn, boundaryFacts, candidates, completedBatch, compressionBytes, conflictIndex, historySummary, recoverBlocks, stored, tools } from './units.mjs';
+import { beginsTurn, boundaryFacts, candidates, completedBatch, compressionBytes, conflictIndex, historySummary, inputLabel, recoverBlocks, requestInput, stored, tools } from './units.mjs';
 import { foldReads, recallText, recoveryCost, validQuery } from './readbacks.mjs';
 
 const projections = new WeakMap();
@@ -9,7 +9,13 @@ const already = 'Already checked this work. Nothing compressed. Stop.';
 export { historySummary };
 
 export function cleanReceipt(text) {
-  return /\btokens?\b/iu.test(text) ? 'Historical compression result. Metrics unavailable.' : text;
+  if (/^Input(?: after)?: \d+(?: → \d+ tokens \([+-]?\d+\)| tokens) · (?:Compressed |Preview: )/u.test(text)) return text;
+  if (!/\b(?:tokens?|bytes?)\b|Metrics unavailable/iu.test(text)) return text;
+  const counts = text.match(/^Compressed \d+ messages? into \d+ summar(?:y|ies)/u);
+  if (counts) return `${counts[0]}. Stop.`;
+  const preview = text.match(/^Preview: \d+ spans?(?:, \d+ messages?)?/u);
+  if (preview) return `${preview[0]}. Stop if no directory follows.`;
+  return 'Historical compression result.';
 }
 
 export function lastRequestUsage(ctx, messages = ctx.sessionManager.buildSessionProjection().messages) {
@@ -18,7 +24,7 @@ export function lastRequestUsage(ctx, messages = ctx.sessionManager.buildSession
   if (!model || last?.role !== 'assistant' || last.provider !== model.provider || last.model !== model.id ||
       !['stop', 'length', 'toolUse'].includes(last.stopReason)) return;
   const tokens = last.usage?.totalTokens;
-  if (!Number.isSafeInteger(tokens) || tokens <= 0) return;
+  if (last.usage?.estimated || !Number.isSafeInteger(tokens) || tokens <= 0) return;
   return { tokens, contextWindow: model.contextWindow };
 }
 
@@ -242,7 +248,7 @@ function directory(history, spans, mode) {
 }
 
 function owner(manager, leaf, callId, name, params) {
-  let found = false;
+  let found;
   for (let id = manager.getLeafId(); id !== leaf;) {
     const entry = id && manager.getEntry(id);
     if (entry?.type === 'message') {
@@ -254,7 +260,7 @@ function owner(manager, leaf, callId, name, params) {
         const values = supplied?.summaries;
         if (!Array.isArray(values) || values.length !== params.summaries.length || values.some((text, i) => text !== params.summaries[i])) return false;
       } else if (!validQuery(supplied) || supplied.query !== params.query || (supplied.role ?? undefined) !== (params.role ?? undefined)) return false;
-      found = true;
+      found = entry.message;
     } else if (entry?.type !== 'custom' || entry.customType === 'pi-dcp-state') return false;
     id = entry.parentId;
   }
@@ -343,7 +349,7 @@ function spanCount(count) {
 }
 
 function coverage(plan) {
-  return `${spanCount(plan.spans.length)}, ${plan.count} ${plan.count === 1 ? 'message' : 'messages'}, ${plan.total} UTF-8 bytes`;
+  return `${spanCount(plan.spans.length)}, ${plan.count} ${plan.count === 1 ? 'message' : 'messages'}`;
 }
 
 function cleanEcho(text, preview) {
@@ -469,9 +475,13 @@ export function prepareCompression(state, config, getMessages, manager, callId, 
     if (history !== projections.get(state) || history.refs !== state.messageIds.byRawId ||
         state.sessionId !== history.session || manager.getSessionId() !== history.session || manager.getLeafId() !== leaf ||
         mode !== config.compress.mode || !original.length || original !== getMessages() || original.length !== history.source.length ||
-        !callId || state.toolParameters.has(callId) || history.orphaned.has(callId) || !owner(manager, history.leaf, callId, 'compress', { summaries })) throw new Error(stale);
+        !callId || state.toolParameters.has(callId) || history.orphaned.has(callId)) throw new Error(stale);
+    const request = owner(manager, history.leaf, callId, 'compress', { summaries });
+    if (!request) throw new Error(stale);
+    return request;
   };
-  check();
+  const request = check();
+  const input = requestInput(request);
   const { preview } = history;
   if (state.manualMode && (!preview || !summaries.length)) return { message: 'Manual mode: wait for /dcp:compress. Stop.' };
   if (!summaries.length) {
@@ -480,7 +490,7 @@ export function prepareCompression(state, config, getMessages, manager, callId, 
     if (!plan.spans.length) return { message: `${plan.reason} Stop.` };
     const length = history.source.length;
     history.pending = { callId, leaf, session: history.session, plan, length, digest: selectionDigest(state, config, history, plan, length) };
-    return { message: `Preview: ${coverage(plan)}. Stop if no directory follows.` };
+    return { message: `${inputLabel(input)}Preview: ${coverage(plan)}. Stop if no directory follows.` };
   }
   if (!preview || preview.spans.length !== summaries.length && (summaries.includes(null) ||
       preview.rows.length !== summaries.length && preview.focus?.size !== summaries.length)) return { message: 'No matching preview. Nothing compressed. Stop.' };
@@ -489,9 +499,9 @@ export function prepareCompression(state, config, getMessages, manager, callId, 
   const kept = summaries.filter(value => value === '').length;
   const skipped = [kept && `${kept} kept`, invalid && `${invalid} invalid join group(s) kept intact`].filter(Boolean).join(', ');
   const count = selected.reduce((n, item) => n + item.visibleCount, 0);
-  const { netBytes, receipt } = compressionBytes(count, before, after, recovery, argumentsCopy, selected.length, skipped);
+  const { netBytes, receipt } = compressionBytes(count, before, after, recovery, argumentsCopy, selected.length, skipped, input);
   if (!selected.length) return { message: `Nothing compressed: ${skipped || 'no selection'}. Stop.` };
-  if (netBytes <= 0) return { message: `Nothing compressed: no net saving (${before} → ${after} UTF-8 bytes${recovery ? `, ${recovery} bytes restored` : ''}, plus call and receipt). Stop.` };
+  if (netBytes <= 0) return { message: 'Nothing compressed: no net saving after restoring reads and including the call and receipt. Stop.' };
   const single = mode === 'message';
   const ref = index => state.messageIds.byIndex.get(index);
   const entries = selected.map(({ first, last, summary, consumed, visibleBytes, visibleCount }) => ({
@@ -511,6 +521,10 @@ export function prepareCompression(state, config, getMessages, manager, callId, 
     },
     netBytes,
     receipt,
+    input,
+    provider: request.provider,
+    model: request.model,
+    responseId: request.responseId,
     params: { topic: 'Earlier completed work', [single ? 'targets' : 'content']: entries },
   };
 }

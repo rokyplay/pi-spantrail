@@ -65,7 +65,7 @@ test('stock Pi previews and compresses a completed step without changing the liv
   assert.deepEqual(errors, []);
   const bytes = Buffer.byteLength(`read${JSON.stringify({ path: 'sample' })}${body}done`);
   const probe = await submit('preview', []);
-  assert.ok(probe.content[0].text.includes(`${bytes} UTF-8 bytes`));
+  assert.match(probe.content[0].text, /Preview: 1 span, 3 messages\./u);
   const preview = await runner.emitContext(structuredClone(messages));
   assert.deepEqual(preview.slice(0, -1), messages.slice(0, -1));
   assert.match(preview.at(-1).content.at(-1).text, /\[DCP preview .*\n• 2–4 read\+reply\n/u);
@@ -79,7 +79,7 @@ test('stock Pi previews and compresses a completed step without changing the liv
   const commit = projected.at(-2).content[0];
   assert.equal(details.netBytes, bytes - details.summaryBytes - Buffer.byteLength(commit.name + JSON.stringify(commit.arguments) + result.content[0].text));
   assert.ok(details.netBytes > 0);
-  assert.doesNotMatch(JSON.stringify([probe, preview.at(-1), result]), /token|estimate|~/iu);
+  assert.doesNotMatch(JSON.stringify([probe.content, preview.at(-1).content, result.content]), /token|estimate|bytes|unknown|unavailable|~/iu);
   assert.equal(projected[1].customType, 'dcp-history-summary');
   assert.deepEqual(projected[2], before.at(-1));
   assert.deepEqual(messages.slice(0, before.length), before);
