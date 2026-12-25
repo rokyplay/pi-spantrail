@@ -2,6 +2,7 @@ import { trigger } from './units.mjs';
 
 const changes = {
   'config.ts': [
+    ['  config.compress.protectedTools = ["compress"];', ''],
     ['  config.compress.maxContextLimit = 200000;\n  config.compress.minContextLimit = 100000;', `  config.compress.maxContextLimit = "80%";
   config.compress.minContextLimit = "65%";
   config.compress.nudgeFrequency = 15;
@@ -22,6 +23,7 @@ const changes = {
     [/const TRIGGER =\s+"[^"\n]*";/u, `const TRIGGER =\n  ${JSON.stringify(trigger)};`],
   ],
   'compress/blocks.ts': [
+    ['        state.subAgentResultCache,', ''],
     ['      messagesState.blocksById.delete(blockId);', `      block.startIndex = block.endIndex = block.anchorIndex = -1;
       block.parentBlockIds = [];
       block.effectiveMessageIndices = [];
@@ -56,7 +58,7 @@ ${indent}}`];
     const label = summaries.length ? count + "/" + summaries.length + " summaries" : "preview";
     line += dcpTheme.fg("muted", " · " + label);
   } else if (Array.isArray(selected)) {`],
-    ['    if (!options.expanded) return new TruncatedText(header);', '    if (!options.expanded) return new TruncatedText(isFiniteNonNegative(meta.netBytes) && originalText ? dcpTheme.fg("text", originalText) : header);'],
+    ['    if (!options.expanded) return new TruncatedText(header);', '    if (!options.expanded) return new TruncatedText(Number.isFinite(meta.netBytes) && originalText ? dcpTheme.fg("text", originalText) : header);'],
     ['  const originalText = extractOriginalText(result);', '  const originalText = cleanReceipt(extractOriginalText(result));'],
     ['import { flattenDcpLabel, formatDcpTokens } from "./formatters.ts";', 'import { flattenDcpLabel } from "./formatters.ts";\nimport { cleanReceipt } from "spans:projection";'],
     [/^  parts\.push\(theme\.fg\("text", `\$\{formatDcpTokens\(meta\.compressedTokens, true\)\} input`\)\);\n  parts\.push\(theme\.fg\("text", `\$\{formatDcpTokens\(meta\.summaryTokens, true\)\} summary`\)\);\n/mu, ''],

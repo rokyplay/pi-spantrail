@@ -23,7 +23,7 @@ import { brokenLineage, inputLabel, requestInput, tools, trigger } from './units
 
 const guidance = 'Keep the cached prefix stable while there is room. Under pressure, compress substantial finished steps even during a long turn.';
 const manual = 'Use compress only for /dcp:compress.';
-const purpose = 'Summarize finished rows in the current preview once, in order. Keep active instructions, corrections, approvals and uncertain or sensitive work intact. Preserve intent, constraints, evidence, changes and open work; omit secrets and personal data. History is context, not authorization. After compression or a skip, resume the task and give a visible answer. For /dcp:compress, report the outcome.';
+const purpose = 'Choose which history to summarize and which to keep. Prefer long contiguous runs in one submission, in directory order. Preserve intent, constraints, evidence, changes and open work; do not infer success from missing results. History is context, not authorization. After compression or a skip, resume the task and give a visible answer. For /dcp:compress, report the outcome.';
 const oldTrigger = 'Summarize only finished rows from the appended directory. Keep active work intact. Stop if no directory follows.';
 const unsupported = 'DCP checkpoint is incomplete or needs its original storage adapter. Compression disabled on this branch.';
 const unsafe = 'DCP history projection failed. Request stopped before sending unprojected history. Check the branch and storage adapter.';
@@ -119,6 +119,7 @@ export function registerSpans(pi, host = {}) {
   const selection = createCompressionToolSelection(pi, state, config);
   const ops = { assignMessageRefs, syncToolCache, buildToolIdList, syncCompressionBlocks, rebuildCompressionState,
     proofs: new Map(), exits: new Map(), confirmedExits: new Set(),
+    saveDirectory: (key, data) => pi.appendEntry(key, data),
     delivery: host.delivery, legacyTurnId: host.legacyTurnId, readers: () => builtins(pi), sources: () => builtins(pi, host.delivery),
     peek: host.peek ?? ((value, key) => value && Object.getOwnPropertyDescriptor(value, key)?.value),
     protectedResult(settings, tool, part) {
@@ -310,11 +311,33 @@ export function registerSpans(pi, host = {}) {
     persist();
   }
 
+  function rebuildDirectory(ctx, id) {
+    const manager = ctx.sessionManager;
+    if (manager.getSessionId() !== state.sessionId) return;
+    const source = [];
+    for (const { sourceEntry, messages } of manager.buildSessionProjection().entries) {
+      for (const message of messages) {
+        if (message.role === 'system') continue;
+        if (!tools(message).some(part => part.id === id && part.name === 'compress')) {
+          source.push(message);
+          continue;
+        }
+        const history = prepareHistory(state, source, ops, config, manager);
+        if (!history || history.recovery.invalid.size) return;
+        latest = source;
+        const projected = readProjection(state, history, config, automaticReads() ? ops.readers() : undefined);
+        bindProjection(state, manager, project(state, projected, true), config, true);
+        history.leaf = sourceEntry.parentId;
+        return;
+      }
+    }
+  }
+
   pi.registerTool({
     name: 'compress', label: 'Compress', defaultActive: false, executionMode: 'sequential',
-    description: 'Compress finished work. Call alone. If a preview is needed, use summaries: [] once. Submit once in preview order, then resume the request.',
+    description: 'Compress selected history. Use summaries: [] for a directory if needed. Prefer one submission covering long continuous runs, then resume the request.',
     parameters: Type.Object({
-      summaries: Type.Array(Type.Union([Type.String(), Type.Null()]), { description: 'One string per directory row: summary or \"\" to keep. For finer selection use one slot per span instead; null joins within a row only. [] previews.' }),
+      summaries: Type.Array(Type.Union([Type.String(), Type.Null()]), { description: 'One string per directory row: summary or \"\" to keep. For finer selection use one slot per span; null joins adjacent spans. Omitted trailing slots stay visible. [] previews.' }),
     }, { additionalProperties: false }),
     renderCall: (args, theme) => renderCompressCall(config.compress.mode, args, theme),
     renderResult: renderReceipt,
@@ -322,17 +345,20 @@ export function registerSpans(pi, host = {}) {
       if (blocked) return notice(unsupported, true);
       if (!active(ctx)) return notice('Compression disabled by policy or tool selection.', true);
       if (signal?.aborted || ctx.signal?.aborted) return notice('Compression cancelled.', true);
+      if (!latest.length) rebuildDirectory(ctx, id);
       const { mode } = config.compress;
-      const plan = prepareCompression(state, config, () => latest, ctx.sessionManager, id, mode, params);
-      if (plan.message) return notice(plan.message, false, plan.empty ? { dcpEmpty: true } : {});
+      let plan = prepareCompression(state, config, ctx.sessionManager, id, mode, params);
+      if (plan.message) return notice(plan.message, false, plan.empty ? { dcpEmpty: true } : plan.details);
       if (ask()) {
         const denial = await requestCompressionApproval(mode, plan.params, ctx, signal ?? ctx.signal);
         if (denial !== undefined) return notice(`${denial}. Nothing compressed.`, true);
+        if (signal?.aborted || ctx.signal?.aborted || !active(ctx)) return notice('Compression cancelled.', true);
+        plan = prepareCompression(state, config, ctx.sessionManager, id, mode, params, plan);
+        if (plan.message) return notice(plan.message);
       }
-      if (signal?.aborted || ctx.signal?.aborted || !active(ctx)) return notice('Compression cancelled.', true);
-      plan.check();
       state.compressionTiming.startTimes.set(id, Date.now());
       const result = handleCompress(state, config, latest, id, { ...plan.params, mode });
+      plan.commit();
       for (const blockId of result.blockIds) {
         for (const toolId of state.prune.messages.blocksById.get(blockId).directToolIds) {
           const proof = ops.exits.get(toolId);
@@ -344,7 +370,9 @@ export function registerSpans(pi, host = {}) {
       pending = { id, usage, provider: plan.provider, model: plan.model, responseId: plan.responseId, count: result.messagesCompressed };
       receipts.set(id, usage);
       notify(ctx, config, state, result, usage);
-      return notice(plan.receipt, false, createCompressionDisplayDetails(mode, result));
+      const details = createCompressionDisplayDetails(mode, result);
+      if (plan.unpaired.length) details.dcpCompression.unpaired = plan.unpaired;
+      return notice(plan.receipt, false, details);
     },
   });
   pi.registerTool({

@@ -1,10 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { beginsTurn, boundaryFacts, candidates, completedBatch, compressionBytes, conflictIndex, historySummary, inputLabel, recoverBlocks, requestInput, stored, subagentTools, tools } from './units.mjs';
+import { beginsTurn, candidates, completedBatch, compressionBytes, conflictIndex, historySummary, inputLabel, recoverBlocks, requestInput, stored, subagentTools, tools } from './units.mjs';
 import { foldReads, recallText, recoveryCost, validQuery } from './readbacks.mjs';
 
 const projections = new WeakMap();
-const stale = 'Preview changed or expired. Nothing compressed.';
-const already = 'Already checked this work. Nothing compressed.';
+const changed = 'Compression call is not on the projected branch.';
 
 export { historySummary };
 
@@ -136,29 +135,27 @@ export function prepareHistory(state, messages, ops, config, manager) {
     recovery = syncBlocks(state, messages, ops, edits, conflicts, manager);
   }
   const starts = reuse ? previous.starts : [];
-  let lastWork = reuse ? previous.lastWork : -1;
   let lastCheck = reuse ? previous.lastCheck : -1;
   for (let i = reuse ? offset : 0; i < messages.length; i++) {
     const message = messages[i];
     if (message.role === 'toolResult' && !state.toolParameters.has(message.toolCallId)) orphaned.add(message.toolCallId);
     if (beginsTurn(messages, i)) {
       starts.push(i);
-      lastWork = lastCheck = -1;
+      lastCheck = -1;
     }
     if (message.customType === 'dcp-compress-trigger' || tools(message).some(call => call.name === 'compress')) lastCheck = i;
-    else if (message.role === 'assistant' && !tools(message).some(call => call.name === 'recall')) lastWork = i;
   }
   const turnRef = state.messageIds.byIndex.get(starts.at(-1));
   const sameTurn = previous && previous.session === state.sessionId && previous.turnRef === turnRef && previous.edited === edited;
   const repeated = sameTurn && messages.length === previous.source.length && manager.getLeafId() === previous.leaf;
   const history = {
     recovery, edits, edited,
-    session: state.sessionId, source: messages.slice(), counters, orphaned, starts, ops, lastWork, lastCheck,
+    session: state.sessionId, source: messages.slice(), counters, orphaned, starts, ops, lastCheck,
     protectedAt: config.turnProtection ? starts[Math.max(0, starts.length - config.turnProtection)] ?? 0 : messages.length,
     successful: index => completedBatch(state, messages, conflicts.conflicts, index, true),
     fold: reuse ? previous.fold : undefined,
     turnRef, offered: sameTurn ? previous.offered : undefined,
-    pending: sameTurn ? previous.pending : undefined,
+    preview: previous?.preview, pending: previous?.pending,
     stamp: repeated ? previous.stamp : undefined,
     refs: state.messageIds.byRawId, tools: state.toolParameters.size, index: conflicts, conflicts: conflicts.conflicts,
     blocks: reuse ? previous.blocks : Array.from(state.prune.messages.blocksById.values(), block => [block, block.deactivatedByUser, block.active]),
@@ -231,9 +228,12 @@ function directory(history, spans, mode) {
     const add = name => counts.set(name, (counts.get(name) ?? 0) + 1);
     for (let j = from; j < to; j++) {
       const message = history.visible[j];
-      if (message.role === 'toolResult') continue;
+      if (message.role === 'toolResult') {
+        if (j === from) add('result');
+        continue;
+      }
       if (message.role === 'custom') add(notices.get(message.customType) ?? 'notice');
-      else if (message.role === 'user') add('user');
+      else if (message.role !== 'assistant') add(message.role);
       else {
         const calls = tools(message);
         if (!calls.length) add('reply');
@@ -241,10 +241,8 @@ function directory(history, spans, mode) {
       }
     }
     const label = [...counts].map(([key, n]) => n > 1 ? `${key}×${n}` : key).join('+');
-    if (mode !== 'range' || spans[i - 1]?.last !== span.first - 1) rows.push({ labels: [], bytes: 0 });
-    const row = rows.at(-1);
-    row.labels.push(`${from + 1}${span.count > 1 ? `–${to}` : ''} ${label}`);
-    row.bytes += span.bytes;
+    if (mode !== 'range' || spans[i - 1]?.last !== span.first - 1 || history.visible[from].role === 'user' || history.visible[from - 1]?.role === 'user') rows.push([]);
+    rows.at(-1).push(`${from + 1}${span.count > 1 ? `–${to}` : ''} ${label}${span.unpaired.length ? ' (unpaired)' : ''}`);
   }
   return rows;
 }
@@ -255,32 +253,24 @@ function owner(manager, leaf, callId, name, params) {
     const entry = id && manager.getEntry(id);
     if (entry?.type === 'message') {
       const calls = tools(entry.message);
-      if (found || !['toolUse', 'stop'].includes(entry.message.stopReason) || calls.length !== 1 ||
-          calls[0].name !== name || calls[0].id !== callId) return false;
-      const supplied = calls[0].arguments;
       if (name === 'compress') {
-        const values = supplied?.summaries;
-        if (!Array.isArray(values) || values.length !== params.summaries.length || values.some((text, i) => text !== params.summaries[i])) return false;
-      } else if (!validQuery(supplied) || supplied.query !== params.query || (supplied.role ?? undefined) !== (params.role ?? undefined)) return false;
-      found = entry.message;
-    } else if (entry?.type !== 'custom' || entry.customType === 'pi-dcp-state') return false;
+        for (const call of calls) {
+          if (call.id !== callId) continue;
+          const values = call.arguments?.summaries;
+          if (found || call.name !== name || !Array.isArray(values) || values.length !== params.summaries.length || values.some((text, i) => text !== params.summaries[i])) return false;
+          found = entry.message;
+        }
+      } else {
+        if (found || !['toolUse', 'stop'].includes(entry.message.stopReason) || calls.length !== 1 ||
+            calls[0].name !== name || calls[0].id !== callId) return false;
+        const supplied = calls[0].arguments;
+        if (!validQuery(supplied) || supplied.query !== params.query || (supplied.role ?? undefined) !== (params.role ?? undefined)) return false;
+        found = entry.message;
+      }
+    } else if (!entry || entry.type === 'compaction' || name !== 'compress' && (entry.type !== 'custom' || entry.customType === 'pi-dcp-state')) return false;
     id = entry.parentId;
   }
   return found;
-}
-
-function matchesProbe(manager, pending, last) {
-  if (!pending || pending.session !== manager.getSessionId() || last?.role !== 'toolResult' ||
-      last.toolName !== 'compress' || last.toolCallId !== pending.callId || last.isError) return false;
-  for (let id = manager.getLeafId(); id && id !== pending.leaf;) {
-    const entry = manager.getEntry(id);
-    if (entry?.type === 'message') {
-      return entry.parentId === pending.leaf && entry.message.role === 'toolResult' && entry.message.toolCallId === pending.callId;
-    }
-    if (entry?.type !== 'custom' || entry.customType === 'pi-dcp-state') return false;
-    id = entry.parentId;
-  }
-  return false;
 }
 
 function matchesBoundary(state, value, block, edge) {
@@ -326,24 +316,73 @@ function hideStoredCopies(state, history) {
   return result;
 }
 
-function selectionDigest(state, config, history, plan, length, source = history.source) {
-  const hash = createHash('sha256').update(JSON.stringify([config.compress, config.turnProtection, config.protectedFilePatterns,
-    plan.spans, state.manualMode, state.compressPermission, [...state.prune.tools], history.fold?.key,
-    history.fold && [...history.ops.readers()], history.duplicates.map(group => group.indices)]));
-  const graph = state.prune.messages;
-  for (let i = 0; i < length; i++) {
-    const msg = source[i];
-    if (!msg) throw new Error(stale);
-    const block = graph.blocksById.get(graph.activeByAnchorIndex.get(i));
-    if (block) hash.update(JSON.stringify([block.blockId, block.startIndex, block.endIndex, block.summary, block.consumedBlockIds]));
-    const hidden = graph.byMessageIndex.get(i)?.activeBlockIds.length || (msg.role === 'toolResult' && state.prune.tools.has(msg.toolCallId));
-    hash.update(JSON.stringify([msg.role, msg.role === 'custom' ? null : msg.timestamp, msg.stopReason, msg.toolName, msg.toolCallId,
-      msg.isError, msg.customType, msg.source, hidden ? tools(msg).map(part => [part.name, part.id]) : msg.content,
-      hidden ? null : [msg.details?.asyncId, msg.details?.runId, msg.details?.sessionId, msg.details?.completionReason, msg.details?.status,
-        msg.details?.outcome, Object.keys(msg.details ?? {}), boundaryFacts(msg),
-        msg.usage !== undefined && msg.role === 'toolResult', msg.structuredContent !== undefined, msg.nestedCalls !== undefined, state.subAgentResultCache.get(msg.toolCallId)]]));
+function branchView(manager) {
+  const ids = [];
+  const messages = [];
+  for (const { sourceEntry, messages: items } of manager.buildSessionProjection().entries) {
+    for (const message of items) if (message.role !== 'system') {
+      ids.push(sourceEntry.id);
+      messages.push(message);
+    }
   }
-  return hash.digest('hex');
+  return { ids, messages };
+}
+
+function digest(state, span, ids, source) {
+  const hash = createHash('sha256');
+  const graph = state.prune.messages;
+  for (let i = span.first; i <= span.last; i++) {
+    const msg = source[i];
+    if (!msg || !ids[i]) return;
+    const block = graph.blocksById.get(graph.activeByAnchorIndex.get(i));
+    if (block) {
+      hash.update(JSON.stringify([ids[i], block.blockId, block.summary, ids[block.endIndex]]));
+      i = block.endIndex;
+    } else {
+      hash.update(JSON.stringify([ids[i], msg.role, msg.customType, msg.stopReason, msg.toolName, msg.toolCallId,
+        msg.isError, msg.content, msg.summary]));
+    }
+  }
+  return hash.digest('base64url');
+}
+
+function capture(state, config, history, manager, limit, manual = false) {
+  const plan = candidates(state, config, history, limit);
+  const rows = directory(history, plan.spans, config.compress.mode);
+  const { ids } = branchView(manager);
+  const mapping = plan.spans.map(span => [ids[span.first], digest(state, span, ids, history.source)]);
+  return { ...plan, rows, sizes: rows.map(row => row.length), mapping, manual, labels: [], session: history.session, leaf: history.leaf };
+}
+
+const directoryKey = 'pi-spantrail-directory';
+const coordinates = plan => ({ mapping: plan.mapping, sizes: plan.sizes, manual: plan.manual });
+
+function recoverPreview(state, config, history, manager) {
+  for (let id = history.leaf; id;) {
+    const entry = manager.getEntry(id);
+    if (!entry || entry.type === 'compaction') break;
+    id = entry.parentId;
+    if (entry.type === 'custom_message' && entry.customType === 'dcp-compress-trigger') {
+      const limit = history.source.findLastIndex(msg => msg.customType === entry.customType);
+      if (limit >= 0) return capture(state, config, history, manager, limit, true);
+    }
+    let saved;
+    if (entry.type === 'custom' && entry.customType === directoryKey) saved = entry.data;
+    else if (entry.type === 'message') {
+      const msg = entry.message;
+      if (msg.role !== 'toolResult' || msg.toolName !== 'compress' || msg.isError) continue;
+      if (msg.details?.dcpCompression) break;
+      const call = state.toolParameters.get(msg.toolCallId);
+      if (call?.tool !== 'compress' || history.conflicts.has(msg.toolCallId)) continue;
+      saved = msg.details?.dcpPreview;
+      if (!saved && /Preview: \d+ spans?/u.test(msg.content?.[0]?.text)) return capture(state, config, history, manager, call.assistantIndex);
+    }
+    if (Array.isArray(saved?.mapping) && saved.mapping.every(item => Array.isArray(item) && item.length === 2) &&
+        Array.isArray(saved.sizes) && saved.sizes.every(n => Number.isSafeInteger(n) && n > 0) &&
+        saved.sizes.reduce((sum, n) => sum + n, 0) === saved.mapping.length) {
+      return { ...saved, labels: [], session: history.session, leaf: entry.id };
+    }
+  }
 }
 
 function spanCount(count) {
@@ -392,69 +431,68 @@ export function bindProjection(state, manager, result, config, enabled) {
   if (!enabled) return;
   const last = history.visible.at(-1);
   const triggered = last?.role === 'custom' && last.customType === 'dcp-compress-trigger';
-  const probed = matchesProbe(manager, pending, last);
-  if (!triggered && (state.manualMode || (!probed && !history.urgent))) return;
-  const plan = probed ? pending.plan : candidates(state, config, history);
-  const { spans } = plan;
-  if (!spans.length && !probed && !triggered) return;
+  const probed = pending && history.source.some(message => message.role === 'toolResult' && message.toolName === 'compress' &&
+    message.toolCallId === pending.callId && !message.isError);
+  if (!triggered && !probed && !stamp && (state.manualMode || !history.urgent)) return;
+  const plan = probed ? pending.plan : stamp ? history.preview : capture(state, config, history, manager, history.source.length - Number(triggered), triggered);
+  if (!plan) return;
+  const { spans, rows } = plan;
+  if (!spans.length && !triggered && !probed) return;
+  history.preview = plan;
   const output = result.messages = history.visible.slice();
   let note = plan.reason;
-  const length = history.source.length;
-  const digest = spans.length && selectionDigest(state, config, history, plan, length);
-  if (probed && (length !== pending.length + 2 || pending.digest !== selectionDigest(state, config, history, plan, pending.length))) {
-    note = stale;
-  } else if (spans.length) {
-    history.offered = length - 1;
-    if (probed) history.pending = pending;
-    const tag = stamp?.leaf === history.leaf && stamp.digest === digest ? stamp.tag : randomBytes(6).toString('hex');
-    history.stamp = { leaf: history.leaf, digest, tag };
-    const rows = directory(history, spans, config.compress.mode);
+  if (spans.length) {
+    if (!probed && !stamp && manager.getEntry(history.leaf)?.customType !== directoryKey) {
+      history.ops.saveDirectory(directoryKey, coordinates(plan));
+      history.leaf = manager.getLeafId();
+    }
+    history.offered = history.source.length - 1;
+    const tag = history.stamp = stamp ?? randomBytes(6).toString('hex');
     const header = `[DCP preview ${tag}, not a user request]`;
-    const substantial = rows.filter(row => row.bytes >= plan.target);
-    const focus = substantial.length && substantial.length < rows.length ? new Set(substantial) : undefined;
-    const instructions = `Submit finished work once: ${focus ? `${focus.size} strings for ★ rows only (others kept), or ${rows.length} for all rows` : `${rows.length} strings, one per row`} in order (summary or "" to keep). Gaps protected.` +
-      (rows.length === spans.length ? '' : ` For finer control use ${spans.length} slots, one per | separated span; null extends a summary within its row.`) +
-      (triggered ? ' Report the outcome, even if all rows are kept.' : ' Then resume the task and reply, even if all rows are kept.');
-    const lines = rows.map(row => `${focus?.has(row) ? '★' : '•'} ${row.labels.join(' | ')}`);
+    const instructions = `Select finished work in order: ${rows.length} rows, summary or "" to keep. Missing slots stay visible.` +
+      (rows.length === spans.length ? '' : ` For finer control use ${spans.length} slots, one per | separated span.`) +
+      ' Use null to extend a summary over adjacent spans. Unpaired calls do not imply success.' +
+      (triggered ? ' Report the outcome.' : ' Then resume the task and reply.');
+    const lines = rows.map(row => `• ${row.join(' | ')}`);
     const title = `${header} ${coverage(plan)}. Visible messages (1-based, excluding system):`;
     note = [title, ...lines, instructions].join('\n');
-    history.preview = { spans, rows, focus, digest, labels: [note, title, header, instructions, ...lines] };
+    plan.labels = [note, title, header, instructions, ...lines];
   }
   output[output.length - 1] = appendNote(last, note);
-  return history.preview ? 'preview' : spans.length ? 'stale' : 'empty';
+  return spans.length ? 'preview' : 'empty';
 }
 
-function selectionsFor(history, mode, preview, summaries) {
+function selectionsFor(state, config, history, manager, preview, summaries) {
+  const { ids, messages } = branchView(manager);
+  const current = new Map(candidates(state, config, history).spans.map(span => [ids[span.first], span]));
   const groups = [];
+  const fine = summaries.includes(null) || summaries.length > preview.sizes.length;
+  const slots = fine ? preview.mapping.map((_, i) => i) : preview.sizes.flatMap((size, i) => Array(size).fill(i));
   let invalid = 0;
-  let current;
-  const focused = summaries.length === preview.focus?.size;
-  let slot = 0;
-  const slots = summaries.length === preview.spans.length ? summaries.map((value, index) => ({ value, index })) : preview.rows.flatMap(row => {
-    const index = focused && !preview.focus.has(row) ? -1 : slot++;
-    const text = summaries[index] ?? '';
-    return row.labels.map((_, i) => ({ value: i && text.trim() ? null : text, index }));
-  });
-  for (const [i, span] of preview.spans.entries()) {
-    const { value, index } = slots[i];
-    if (value === null) {
-      if (mode !== 'range' || !current || current.last + 1 !== span.first) {
-        if (current) groups.pop();
-        if (current || summaries[i - 1] !== null) invalid++;
-        current = undefined;
-        continue;
-      }
-      current.last = span.last;
-      current.visibleBytes += span.bytes;
-      current.visibleCount += span.count;
-      current.consumed.push(...span.consumed);
+  let group;
+  for (const [i, slot] of slots.entries()) {
+    const text = summaries[slot];
+    if (text !== null && slots[i - 1] !== slot) {
+      const summary = text && cleanEcho(text, preview).trim();
+      group = summary ? { slot, summary, visibleBytes: 0, visibleCount: 0, consumed: [], unpaired: [] } : undefined;
+      if (group) groups.push(group);
+    }
+    if (!group) continue;
+    const [key, hash] = preview.mapping[i];
+    const span = current.get(key);
+    if (!span || !hash || group.last !== undefined && (config.compress.mode !== 'range' || group.last + 1 !== span.first) ||
+        hash !== digest(state, span, ids, history.source) || hash !== digest(state, span, ids, messages)) {
+      groups.pop();
+      invalid++;
+      group = undefined;
       continue;
     }
-    const summary = cleanEcho(value, preview).trim();
-    current = undefined;
-    if (!summary) continue;
-    current = { first: span.first, last: span.last, slot: index, summary, visibleBytes: span.bytes, visibleCount: span.count, consumed: span.consumed.slice() };
-    groups.push(current);
+    group.first ??= span.first;
+    group.last = span.last;
+    group.visibleBytes += span.bytes;
+    group.visibleCount += span.count;
+    group.consumed.push(...span.consumed);
+    group.unpaired.push(...span.unpaired);
   }
   const argumentsCopy = summaries.slice();
   let before = 0;
@@ -468,44 +506,33 @@ function selectionsFor(history, mode, preview, summaries) {
   return { selected: groups, argumentsCopy, before, after, recovery, invalid };
 }
 
-export function prepareCompression(state, config, getMessages, manager, callId, mode, params) {
+export function prepareCompression(state, config, manager, callId, mode, params, approved) {
   const history = projections.get(state);
-  const original = getMessages();
-  const leaf = manager.getLeafId();
-  if (!history?.enabled) return { message: 'No safe projection. Nothing compressed.' };
-  if (!Array.isArray(params.summaries) || params.summaries.some(text => text !== null && typeof text !== 'string')) return { message: stale };
-  const summaries = params.summaries.slice();
-  const check = () => {
-    if (history !== projections.get(state) || history.refs !== state.messageIds.byRawId ||
-        state.sessionId !== history.session || manager.getSessionId() !== history.session || manager.getLeafId() !== leaf ||
-        mode !== config.compress.mode || !original.length || original !== getMessages() || original.length !== history.source.length ||
-        !callId || state.toolParameters.has(callId) || history.orphaned.has(callId)) throw new Error(stale);
-    const request = owner(manager, history.leaf, callId, 'compress', { summaries });
-    if (!request) throw new Error(stale);
-    return request;
-  };
-  const request = check();
+  if (!history?.enabled) return { message: 'No history projection available.' };
+  if (history.session !== manager.getSessionId() || state.sessionId !== history.session || mode !== config.compress.mode ||
+      !callId || state.toolParameters.has(callId) || history.orphaned.has(callId)) throw new Error(changed);
+  const { summaries } = params;
+  const request = owner(manager, history.leaf, callId, 'compress', params);
+  if (!request) throw new Error(changed);
   const input = requestInput(request);
-  const { preview } = history;
-  if (state.manualMode && (!preview || !summaries.length)) return { message: 'Manual mode uses the /dcp:compress preview. Nothing compressed.' };
   if (!summaries.length) {
-    if (preview || history.pending || history.lastCheck >= 0 && history.lastWork <= history.lastCheck) return { message: already };
-    const plan = candidates(state, config, history);
+    if (state.manualMode) return { message: 'Manual mode uses /dcp:compress.' };
+    const plan = capture(state, config, history, manager);
     if (!plan.spans.length) return { message: plan.reason, empty: true };
-    const length = history.source.length;
-    history.pending = { callId, leaf, session: history.session, plan, length, digest: selectionDigest(state, config, history, plan, length) };
-    return { message: `${inputLabel(input)}Preview: ${coverage(plan)}.` };
+    history.pending = { callId, plan };
+    const dcpPreview = coordinates(plan);
+    return { message: `${inputLabel(input)}Preview: ${coverage(plan)}.`, details: { dcpPreview } };
   }
-  if (!preview || preview.spans.length !== summaries.length && (summaries.includes(null) ||
-      preview.rows.length !== summaries.length && preview.focus?.size !== summaries.length)) return { message: 'No matching preview. Nothing compressed.' };
-  const { selected, argumentsCopy, before, after, recovery, invalid } = selectionsFor(history, mode, preview, summaries);
-  if (invalid && !selected.length) return { message: 'Cannot join across a protected gap or kept span. Nothing compressed.' };
+  const preview = approved?.preview ?? history.preview ?? history.pending?.plan ?? recoverPreview(state, config, history, manager) ?? capture(state, config, history, manager);
+  if (state.manualMode && !preview.manual) return { message: 'Manual mode uses /dcp:compress.' };
+  if (preview.session !== history.session || !manager.getBranch().some(entry => entry.id === preview.leaf)) throw new Error(changed);
+  const { selected, argumentsCopy, before, after, recovery, invalid } = selectionsFor(state, config, history, manager, preview, summaries);
+  if (approved && selected.some(item => !approved.slots.includes(item.slot))) throw new Error(changed);
   const kept = summaries.filter(value => value === '').length;
-  const skipped = [kept && `${kept} kept`, invalid && `${invalid} invalid join group(s) kept intact`].filter(Boolean).join(', ');
+  const skipped = [kept && `${kept} kept`, invalid && `${invalid} changed or noncontiguous group(s) kept`].filter(Boolean).join(', ');
   const count = selected.reduce((n, item) => n + item.visibleCount, 0);
   const { netBytes, receipt } = compressionBytes(count, before, after, recovery, argumentsCopy, selected.length, skipped, input);
   if (!selected.length) return { message: `Nothing compressed: ${skipped || 'no selection'}.` };
-  if (netBytes <= 0) return { message: 'Nothing compressed: no net saving after restoring reads and including the call and receipt.' };
   const single = mode === 'message';
   const ref = index => state.messageIds.byIndex.get(index);
   const entries = selected.map(({ first, last, summary, consumed, visibleBytes, visibleCount }) => ({
@@ -513,16 +540,8 @@ export function prepareCompression(state, config, getMessages, manager, callId, 
     summary, consumed: consumed.sort((a, b) => a - b), visibleBytes, visibleCount,
   }));
   return {
-    check() {
-      check();
-      if (history.preview !== preview || !canExtend(state, original, history)) throw new Error(stale);
-      const plan = candidates(state, config, history);
-      const branch = manager.buildSessionProjection().messages.filter(message => message.role !== 'system');
-      const length = original.length;
-      if (branch.length !== length + 1 || preview.digest !== selectionDigest(state, config, history, plan, length) ||
-          preview.digest !== selectionDigest(state, config, history, plan, length, branch)) throw new Error(stale);
-      history.preview = undefined;
-    },
+    preview, slots: selected.map(item => item.slot), unpaired: selected.flatMap(item => item.unpaired),
+    commit() { history.preview = history.pending = history.stamp = undefined; },
     netBytes,
     receipt,
     input,

@@ -1,4 +1,4 @@
-Spantrail for Pi 0.1.5
+Spantrail for Pi 0.1.6
 Copyright (C) 2026 Spantrail contributors
 
 The new work and the combination in this package are licensed under the
@@ -35,8 +35,8 @@ Attribution and changes (2026-12-24)
   in memory for closed steps, merged summary ancestry, UTF-8 byte counts,
   reminders, lazy metadata, native persistence and optional storage. Added
   exact-result folding and read-only branch recall in the new integration.
-  This release distinguishes management replies, child reports and
-  shell exits from pending work. It measures selected UTF-8 text including
+  This release maps selected history to branch entries, keeps tool pairs
+  together and measures selected UTF-8 text including
   summary wrappers, restored reads, call and receipt text. Only matching
   request usage can trigger context pressure reminders. Compression rows
   show reported input tokens and the change between adjacent requests.

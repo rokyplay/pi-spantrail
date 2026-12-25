@@ -84,12 +84,12 @@ test('stock Pi previews and compresses a completed step without changing the liv
   assert.deepEqual(errors, []);
   const bytes = Buffer.byteLength(`read${JSON.stringify({ path: 'sample' })}${body}done`);
   const probe = await submit('preview', []);
-  assert.match(probe.content[0].text, /Preview: 1 span, 3 messages\./u);
+  assert.match(probe.content[0].text, /Preview: 4 spans, 5 messages\./u);
   const preview = await runner.emitContext(structuredClone(messages));
   assert.deepEqual(preview.slice(0, -1), messages.slice(0, -1));
-  assert.match(preview.at(-1).content.at(-1).text, /\[DCP preview .*\n• 2–4 read\+reply\n/u);
+  assert.match(preview.at(-1).content.at(-1).text, /\[DCP preview .*\n• 1 user\n• 2–3 read \| 4 reply\n• 5 user\n/u);
   assert.doesNotMatch(JSON.stringify(messages), /DCP preview/u);
-  const result = await submit('commit', ['中文读取完成🧭。']);
+  const result = await submit('commit', ['', '中文读取完成🧭。']);
   const projected = await runner.emitContext(messages);
   assert.deepEqual(errors, []);
   const details = result.details.dcpCompression;
@@ -102,8 +102,8 @@ test('stock Pi previews and compresses a completed step without changing the liv
   assert.equal(projected[1].customType, 'dcp-history-summary');
   assert.deepEqual(projected[2], before.at(-1));
   assert.deepEqual(messages.slice(0, before.length), before);
-  assert.match(commit.arguments.summaries[0], /duplicate of saved summary omitted/u);
-  assert.deepEqual(messages.at(-2).content[0].arguments.summaries, ['中文读取完成🧭。']);
+  assert.match(commit.arguments.summaries[1], /duplicate of saved summary omitted/u);
+  assert.deepEqual(messages.at(-2).content[0].arguments.summaries, ['', '中文读取完成🧭。']);
   const empty = assistant([]);
   const answer = await end(empty);
   assert.match(answer.content[0].text, /Compressed 3 earlier messages.*original request/u);
@@ -115,7 +115,7 @@ test('manual compression adds one visible result to a thinking-only response and
   const { seed, trigger, submit, runner, messages, end, assistant } = await session(t);
   seed('整理历史');
   await trigger();
-  const result = await submit('manual', ['已完成读取']);
+  const result = await submit('manual', ['', '已完成读取']);
   await runner.emitContext(messages);
   let redraws = 0;
   const row = () => runner.getToolDefinition('compress').renderResult(result, {}, {}, { toolCallId: 'manual', invalidate() { redraws++; } }).render(180).join('');
@@ -131,15 +131,60 @@ test('manual compression adds one visible result to a thinking-only response and
   assert.deepEqual(answer.usage, message.usage);
 });
 
-test('no candidates, with and without a tool call, still gives a visible outcome', async t => {
+test('a short request can be previewed, then compressed after another turn and compressed again', async t => {
+  const { runner, messages, send, user, submit } = await session(t);
+  await send(user('first'));
+  await runner.emitContext(messages);
+  const first = await submit('first-preview', []);
+  assert.match(first.content[0].text, /Preview: 1 span, 1 message\./u);
+  await runner.emitContext(messages);
+  await send(user('inserted'));
+  await runner.emitContext(messages);
+  const result = await submit('first-submit', ['first request']);
+  assert.ok(result.details.dcpCompression.netBytes < 0);
+  const projected = await runner.emitContext(messages);
+  assert.match(projected[0].content, /first request/u);
+  assert.deepEqual(projected[3], messages[3]);
+  await submit('second-preview', []);
+  await runner.emitContext(messages);
+  await submit('second-submit', ['revised request']);
+  const revised = await runner.emitContext(messages);
+  assert.match(revised[0].content, /revised request/u);
+  assert.ok(revised.some(message => message.content[0]?.text === 'inserted'));
+  assert.equal(messages[0].content[0].text, 'first');
+});
+
+test('an empty directory and an unselected short user input still give a visible outcome', async t => {
   const { runner, messages, trigger, send, user, assistant, text, submit, end } = await session(t);
+  await trigger();
+  assert.match((await end(assistant([]))).content[0].text, /No finished work qualified/u);
   await send(user('live'));
   await runner.emitContext(messages);
   await submit('empty', []);
   await runner.emitContext(messages);
-  assert.match((await end(assistant([text(' \n')]))).content.at(-1).text, /No finished work qualified/u);
-  await trigger();
-  assert.match((await end(assistant([]))).content[0].text, /No finished work qualified/u);
+  assert.match((await end(assistant([text(' \n')]))).content.at(-1).text, /Preview only/u);
+});
+
+test('a 204-message preview survives a fresh projection, intervening tools and new input', async t => {
+  const { runner, messages, send, submit, user, assistant, text, call, reply } = await session(t);
+  for (let i = 0; i < 204; i++) await send(assistant([text(`step ${i}`)]));
+  const before = structuredClone(messages);
+  await runner.emitContext(messages);
+  const probe = await submit('preview', []);
+  assert.match(probe.content[0].text, /204 messages/u);
+  await runner.emitContext(messages);
+  await send(call('intervening', 'read', {}));
+  await send(reply('intervening', 'read', [text('new result')], {}));
+  await send(user('new input'));
+  await runner.emit({ type: 'session_tree' });
+  await runner.emitContext(messages);
+  const result = await submit('selected', ['original work']);
+  assert.equal(result.details.dcpCompression.messagesCompressed, 204);
+  const projected = await runner.emitContext(messages);
+  assert.equal(projected[0].customType, 'dcp-history-summary');
+  assert.equal(projected.at(-3).content[0].text, 'new input');
+  assert.ok(projected.some(message => message.toolCallId === 'intervening'));
+  assert.deepEqual(messages.slice(0, 204), before);
 });
 
 test('automatic preview alone covers an empty length stop in this turn', async t => {
@@ -156,7 +201,7 @@ test('a normal tool after compression gets no inserted text and the final reply 
   const { runner, trigger, submit, seed, end, send, text, assistant, call, reply, messages } = await session(t);
   seed('live');
   await trigger();
-  await submit('commit', ['done']);
+  await submit('commit', ['', 'done']);
   await runner.emitContext(messages);
   const next = call('continue', 'read', { path: 'sample' });
   await send(next);

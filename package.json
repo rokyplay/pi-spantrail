@@ -1,10 +1,10 @@
 {
   "name": "pi-spantrail",
   "displayName": "Spantrail for Pi",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "repository": { "type": "git", "url": "git+https://github.com/rokyplay/pi-spantrail.git" },
   "private": true,
-  "description": "One-shot previews and conservative compression of finished Pi conversation spans",
+  "description": "Branch-aware previews and selective compression of Pi conversation spans",
   "type": "module",
   "license": "AGPL-3.0-or-later",
   "engines": { "node": ">=24.15.0" },
