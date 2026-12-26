@@ -1,7 +1,7 @@
 {
   "name": "pi-spantrail",
   "displayName": "Spantrail for Pi",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "repository": { "type": "git", "url": "git+https://github.com/rokyplay/pi-spantrail.git" },
   "private": true,
   "description": "Branch-aware previews and selective compression of Pi conversation spans",

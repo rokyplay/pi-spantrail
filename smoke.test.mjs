@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-async function session(t) {
+async function session(t, settings) {
   const home = mkdtempSync(join(tmpdir(), 'spantrail-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const agent = join(home, 'agent');
   Object.assign(process.env, { HOME: home, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: '1', PI_SKIP_VERSION_CHECK: '1' });
+  if (settings) {
+    mkdirSync(join(agent, 'extensions'), { recursive: true });
+    writeFileSync(join(agent, 'extensions', 'dcp.json'), JSON.stringify(settings));
+  }
   const sdk = await import('@earendil-works/pi-coding-agent');
   const loaded = await sdk.discoverAndLoadExtensions([import.meta.dirname], home, agent);
   assert.deepEqual(loaded.errors, []);
@@ -75,6 +79,26 @@ async function session(t) {
   t.after(() => assert.deepEqual(errors, []));
   return { runner, messages, errors, submit, end, send, trigger, seed, user, text, assistant, call, reply, controller };
 }
+
+test('recall labels legacy user text and masks nearby credentials without quoting generated input', async t => {
+  const { runner, messages, submit, send, user, call } = await session(t, { recall: 'allow' });
+  const legacy = user('green meadow\npassword: placeholder');
+  delete legacy.source;
+  await send(legacy);
+  await send({ ...user('green notification'), source: 'extension' });
+  await send(user('current request'));
+  await runner.emitContext(messages);
+  await submit('preview', []);
+  await runner.emitContext(messages);
+  const resultBlock = await submit('commit', ['archived', null]);
+  assert.equal(resultBlock.details.dcpCompression.messagesCompressed, 2);
+  await runner.emitContext(messages);
+  const params = { query: 'green', role: 'user' };
+  await send(call('lookup', 'recall', params));
+  const result = await runner.getToolDefinition('recall').execute('lookup', params, undefined, undefined, runner.createContext());
+  assert.match(result.content[0].text, /source not recorded.*green meadow.*\[redacted\]/u);
+  assert.doesNotMatch(result.content[0].text, /placeholder|notification/u);
+});
 
 test('stock Pi previews and compresses a completed step without changing the live request', async t => {
   const { runner, messages, errors, submit, end, seed, assistant } = await session(t);
