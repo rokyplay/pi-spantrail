@@ -100,6 +100,8 @@ test('recall labels legacy user text and masks nearby credentials without quotin
   assert.doesNotMatch(result.content[0].text, /placeholder|notification/u);
 });
 
+const range = (from, to, summary) => ({ from, to, summary });
+
 test('stock Pi previews and compresses a completed step without changing the live request', async t => {
   const { runner, messages, errors, submit, end, seed, assistant } = await session(t);
   const body = seed('live');
@@ -111,9 +113,9 @@ test('stock Pi previews and compresses a completed step without changing the liv
   assert.match(probe.content[0].text, /Preview: 4 spans, 5 messages\./u);
   const preview = await runner.emitContext(structuredClone(messages));
   assert.deepEqual(preview.slice(0, -1), messages.slice(0, -1));
-  assert.match(preview.at(-1).content.at(-1).text, /\[DCP preview .*\n• 1 user\n• 2–3 read \| 4 reply\n• 5 user\n/u);
+  assert.match(preview.at(-1).content.at(-1).text, /\[DCP preview .*\n• 1 user\n• 2–3: 2 read \| 3 reply\n• 4 user\n/u);
   assert.doesNotMatch(JSON.stringify(messages), /DCP preview/u);
-  const result = await submit('commit', ['', '中文读取完成🧭。']);
+  const result = await submit('commit', [range(2, 3, '中文读取完成🧭。')]);
   const projected = await runner.emitContext(messages);
   assert.deepEqual(errors, []);
   const details = result.details.dcpCompression;
@@ -126,8 +128,8 @@ test('stock Pi previews and compresses a completed step without changing the liv
   assert.equal(projected[1].customType, 'dcp-history-summary');
   assert.deepEqual(projected[2], before.at(-1));
   assert.deepEqual(messages.slice(0, before.length), before);
-  assert.match(commit.arguments.summaries[1], /duplicate of saved summary omitted/u);
-  assert.deepEqual(messages.at(-2).content[0].arguments.summaries, ['', '中文读取完成🧭。']);
+  assert.match(commit.arguments.summaries[0].summary, /duplicate of saved summary omitted/u);
+  assert.deepEqual(messages.at(-2).content[0].arguments.summaries, [range(2, 3, '中文读取完成🧭。')]);
   const empty = assistant([]);
   const answer = await end(empty);
   assert.match(answer.content[0].text, /Compressed 3 earlier messages.*original request/u);
@@ -139,7 +141,7 @@ test('manual compression adds one visible result to a thinking-only response and
   const { seed, trigger, submit, runner, messages, end, assistant } = await session(t);
   seed('整理历史');
   await trigger();
-  const result = await submit('manual', ['', '已完成读取']);
+  const result = await submit('manual', [range(2, 3, '已完成读取')]);
   await runner.emitContext(messages);
   let redraws = 0;
   const row = () => runner.getToolDefinition('compress').renderResult(result, {}, {}, { toolCallId: 'manual', invalidate() { redraws++; } }).render(180).join('');
@@ -202,13 +204,31 @@ test('a 204-message preview survives a fresh projection, intervening tools and n
   await send(user('new input'));
   await runner.emit({ type: 'session_tree' });
   await runner.emitContext(messages);
-  const result = await submit('selected', ['original work']);
+  const result = await submit('selected', [range(1, 204, 'original work')]);
   assert.equal(result.details.dcpCompression.messagesCompressed, 204);
   const projected = await runner.emitContext(messages);
   assert.equal(projected[0].customType, 'dcp-history-summary');
   assert.equal(projected.at(-3).content[0].text, 'new input');
   assert.ok(projected.some(message => message.toolCallId === 'intervening'));
   assert.deepEqual(messages.slice(0, 204), before);
+});
+
+test('a manual skip is visible; an automatic directory submits once and returns to the live request', async t => {
+  const { runner, messages, seed, trigger, submit, end, assistant, send, text, user } = await session(t);
+  seed('manual');
+  const manual = await trigger();
+  assert.match(manual.at(-1).content, /end this manual request/u);
+  const skipped = await end(assistant([]));
+  assert.match(skipped.content[0].text, /No summary was submitted/u);
+  assert.doesNotMatch(skipped.content[0].text, /original request/u);
+  await send({ ...assistant([text('done')]), usage: { totalTokens: 9100 } });
+  await send(user('live'));
+  const offered = await runner.emitContext(messages);
+  assert.match(offered.at(-1).content[0].text, /resume the original task/u);
+  await submit('automatic', [range(2, 3, 'read complete')]);
+  const result = await runner.emitContext(messages);
+  assert.doesNotMatch(JSON.stringify(result), /DCP preview|manual request complete/u);
+  assert.match((await end(assistant([]))).content[0].text, /original request/u);
 });
 
 test('automatic preview alone covers an empty length stop in this turn', async t => {
@@ -225,7 +245,7 @@ test('a normal tool after compression gets no inserted text and the final reply 
   const { runner, trigger, submit, seed, end, send, text, assistant, call, reply, messages } = await session(t);
   seed('live');
   await trigger();
-  await submit('commit', ['', 'done']);
+  await submit('commit', [range(2, 3, 'done')]);
   await runner.emitContext(messages);
   const next = call('continue', 'read', { path: 'sample' });
   await send(next);

@@ -1,4 +1,4 @@
-Spantrail for Pi 0.1.7
+Spantrail for Pi 0.1.8
 Copyright (C) 2026 Spantrail contributors
 
 The new work and the combination in this package are licensed under the
@@ -36,9 +36,9 @@ Attribution and changes (2026-12-24)
   reminders, lazy metadata, native persistence and optional storage. Added
   exact-result folding and read-only branch recall in the new integration.
   Recall distinguishes user-role history without source metadata from
-  recorded interactive and RPC inputs. This release maps selected history
-  to branch entries, keeps tool pairs
-  together and measures selected UTF-8 text including
+  recorded interactive and RPC inputs. This release replaces positional
+  summary slots with explicit inclusive span ranges, maps selections to
+  branch entries, keeps tool pairs together and measures UTF-8 text including
   summary wrappers, restored reads, call and receipt text. Only matching
   request usage can trigger context pressure reminders. Compression rows
   show reported input tokens and the change between adjacent requests.

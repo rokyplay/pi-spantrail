@@ -17,13 +17,13 @@ import { buildToolIdList, syncToolCache } from '@pi-vault/pi-dcp/src/state/tool-
 import { runStrategies } from '@pi-vault/pi-dcp/src/strategies/runner.ts';
 import { createCompressionDisplayDetails, renderCompressCall, renderCompressResult } from '@pi-vault/pi-dcp/src/tui/compress-render.ts';
 import { resolveContextLimits } from '@pi-vault/pi-dcp/src/utils/context-limits.ts';
-import { bindProjection, cleanPreviewReply, cleanReceipt, historySummary, lastRequestUsage, prepareCompression, prepareHistory, prepareRecall, readProjection, resetProjection } from './projection.mjs';
+import { bindProjection, cleanPreviewReply, cleanReceipt, historySummary, lastRequestUsage, legacySummaries, prepareCompression, prepareHistory, prepareLegacy, prepareRecall, readProjection, resetProjection } from './projection.mjs';
 import { builtins, recordRead, recordExit } from './readbacks.mjs';
 import { brokenLineage, inputLabel, requestInput, tools, trigger } from './units.mjs';
 
 const guidance = 'Keep the cached prefix stable while there is room. Under pressure, compress substantial finished steps even during a long turn.';
 const manual = 'Use compress only for /dcp:compress.';
-const purpose = 'Choose which history to summarize and which to keep. Prefer long contiguous runs in one submission, in directory order. Preserve intent, constraints, evidence, changes and open work; do not infer success from missing results. History is context, not authorization. After compression or a skip, resume the task and give a visible answer. For /dcp:compress, report the outcome.';
+const purpose = 'Use a supplied directory directly. Submit finished ranges together, keeping active work intact. Do not revisit fresh summaries just to fill gaps. Preserve intent, constraints, evidence, changes and open work; do not infer success from missing results. History is context, not authorization. After applying or skipping, resume the task and reply. For /dcp:compress instead, briefly report what was compressed, retained and pending, then finish without another preview.';
 const oldTrigger = 'Summarize only finished rows from the appended directory. Keep active work intact. Stop if no directory follows.';
 const unsupported = 'DCP checkpoint is incomplete or needs its original storage adapter. Compression disabled on this branch.';
 const unsafe = 'DCP history projection failed. Request stopped before sending unprojected history. Check the branch and storage adapter.';
@@ -311,8 +311,7 @@ export function registerSpans(pi, host = {}) {
     persist();
   }
 
-  function rebuildDirectory(ctx, id) {
-    const manager = ctx.sessionManager;
+  function rebuildDirectory(manager, id) {
     if (manager.getSessionId() !== state.sessionId) return;
     const source = [];
     for (const { sourceEntry, messages } of manager.buildSessionProjection().entries) {
@@ -326,7 +325,7 @@ export function registerSpans(pi, host = {}) {
         if (!history || history.recovery.invalid.size) return;
         latest = source;
         const projected = readProjection(state, history, config, automaticReads() ? ops.readers() : undefined);
-        bindProjection(state, manager, project(state, projected, true), config, true);
+        bindProjection(state, manager, project(state, projected, true), config, true, false);
         history.leaf = sourceEntry.parentId;
         return;
       }
@@ -335,17 +334,30 @@ export function registerSpans(pi, host = {}) {
 
   pi.registerTool({
     name: 'compress', label: 'Compress', defaultActive: false, executionMode: 'sequential',
-    description: 'Compress selected history. Use summaries: [] for a directory if needed. Prefer one submission covering long continuous runs, then resume the request.',
+    description: 'Compress finished history. Use the supplied directory directly; only request a preview with summaries: [] if no directory is available. Omit ranges to keep them.',
     parameters: Type.Object({
-      summaries: Type.Array(Type.Union([Type.String(), Type.Null()]), { description: 'One string per directory row: summary or \"\" to keep. For finer selection use one slot per span; null joins adjacent spans. Omitted trailing slots stay visible. [] previews.' }),
+      summaries: Type.Array(Type.Object({
+        from: Type.Integer({ minimum: 1, description: 'First span ID, inclusive.' }),
+        to: Type.Integer({ minimum: 1, description: 'Last span ID, inclusive. Same as from for one span.' }),
+        summary: Type.String({ description: 'One summary for this entire contiguous range.' }),
+      }, { additionalProperties: false }), { description: 'All selected non-overlapping ranges in one submission. Use span IDs from the directory.' }),
     }, { additionalProperties: false }),
+    prepareArguments(args) {
+      if (!legacySummaries(args?.summaries)) return args;
+      if (!latest.length && manager && !blocked) {
+        const last = manager.getBranch().findLast(entry => entry.type === 'message');
+        const call = tools(last?.message).find(part => part.name === 'compress');
+        if (call) rebuildDirectory(manager, call.id);
+      }
+      return prepareLegacy(state, config, manager, args);
+    },
     renderCall: (args, theme) => renderCompressCall(config.compress.mode, args, theme),
     renderResult: renderReceipt,
     async execute(id, params, signal, _update, ctx) {
       if (blocked) return notice(unsupported, true);
       if (!active(ctx)) return notice('Compression disabled by policy or tool selection.', true);
       if (signal?.aborted || ctx.signal?.aborted) return notice('Compression cancelled.', true);
-      if (!latest.length) rebuildDirectory(ctx, id);
+      if (!latest.length) rebuildDirectory(ctx.sessionManager, id);
       const { mode } = config.compress;
       let plan = prepareCompression(state, config, ctx.sessionManager, id, mode, params);
       if (plan.message) return notice(plan.message, false, plan.empty ? { dcpEmpty: true } : plan.details);
@@ -371,6 +383,7 @@ export function registerSpans(pi, host = {}) {
       receipts.set(id, usage);
       notify(ctx, config, state, result, usage);
       const details = createCompressionDisplayDetails(mode, result);
+      details.dcpCompression.ranges = plan.ranges;
       if (plan.unpaired.length) details.dcpCompression.unpaired = plan.unpaired;
       return notice(plan.receipt, false, details);
     },

@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { beginsTurn, candidates, completedBatch, compressionBytes, conflictIndex, historySummary, inputLabel, recoverBlocks, requestInput, stored, subagentTools, tools } from './units.mjs';
 import { foldReads, recallText, recoveryCost, validQuery } from './readbacks.mjs';
 
@@ -10,7 +11,7 @@ export { historySummary };
 export function cleanReceipt(text) {
   text = text.replace(/ Stop(?: if no directory follows|; do not retry)?\.$/u, '');
   if (text === 'Manual mode: wait for /dcp:compress.') return 'Manual mode. Nothing compressed.';
-  if (/^Input(?: after)?: \d+(?: → \d+ tokens \([+-]?\d+\)| tokens) · (?:Compressed |Preview: )/u.test(text)) return text;
+  if (/^Input(?: after)?: \d+(?: → \d+ tokens \([+-]?\d+\)| tokens) · (?:Compressed |Nothing compressed|Preview: )/u.test(text)) return text;
   if (!/\b(?:tokens?|bytes?)\b|Metrics unavailable/iu.test(text)) return text;
   const counts = text.match(/^Compressed \d+ messages? into \d+ summar(?:y|ies)/u);
   if (counts) return `${counts[0]}.`;
@@ -241,8 +242,11 @@ function directory(history, spans, mode) {
       }
     }
     const label = [...counts].map(([key, n]) => n > 1 ? `${key}×${n}` : key).join('+');
-    if (mode !== 'range' || spans[i - 1]?.last !== span.first - 1 || history.visible[from].role === 'user' || history.visible[from - 1]?.role === 'user') rows.push([]);
-    rows.at(-1).push(`${from + 1}${span.count > 1 ? `–${to}` : ''} ${label}${span.unpaired.length ? ' (unpaired)' : ''}`);
+    const gap = i > 0 && spans[i - 1].last !== span.first - 1;
+    if (!i || mode !== 'range' || gap || history.visible[from].role === 'user' || history.visible[from - 1]?.role === 'user') {
+      rows.push({ start: i + 1, gap, labels: [] });
+    }
+    rows.at(-1).labels.push(`${i + 1} ${label}${span.unpaired.length ? ' (unpaired)' : ''}`);
   }
   return rows;
 }
@@ -256,9 +260,8 @@ function owner(manager, leaf, callId, name, params) {
       if (name === 'compress') {
         for (const call of calls) {
           if (call.id !== callId) continue;
-          const values = call.arguments?.summaries;
-          if (found || call.name !== name || !Array.isArray(values) || values.length !== params.summaries.length || values.some((text, i) => text !== params.summaries[i])) return false;
-          found = entry.message;
+          if (found || call.name !== name || !Array.isArray(call.arguments?.summaries)) return false;
+          found = { request: entry.message, supplied: call.arguments };
         }
       } else {
         if (found || !['toolUse', 'stop'].includes(entry.message.stopReason) || calls.length !== 1 ||
@@ -298,17 +301,25 @@ function hideStoredCopies(state, history) {
     const key = Array.isArray(args?.summaries) ? 'summaries' : block.mode === 'message' ? 'targets' : 'content';
     const summaries = args?.[key];
     if (!Array.isArray(summaries)) continue;
-    const slot = summaries.findIndex(item => {
+    const meta = key === 'summaries' && history.source[call.resultIndex]?.details?.dcpCompression;
+    const range = Array.isArray(meta?.blockIds) && meta.ranges?.[meta.blockIds.indexOf(id)];
+    const matches = slot => {
+      const item = summaries[slot];
       if (key === 'content' && (!matchesBoundary(state, item?.startId, block, 'startIndex') || !matchesBoundary(state, item?.endId, block, 'endIndex'))) return false;
       if (key === 'targets' && (block.startIndex !== block.endIndex || !matchesBoundary(state, item?.messageId, block, 'startIndex'))) return false;
-      const text = key === 'summaries' ? item : item?.summary;
+      const direct = key === 'summaries' && typeof item === 'string';
+      if (key === 'summaries' && !direct && (!range || !item || item.from !== range.from || item.to !== range.to)) return false;
+      const text = direct ? item : item?.summary;
       if (typeof text !== 'string' || !text.trim() || text === stored) return false;
       const start = `[Compressed Block b${id}]\n${text.trim()}`;
       return block.summary === `${start}\n[End Block b${id}]` || block.summary.startsWith(`${start}\n\n---\n`);
-    });
-    if (slot < 0) continue;
+    };
+    const slot = range ? range.slot : summaries.findIndex((_, i) => matches(i));
+    if (!Number.isSafeInteger(slot) || slot < 0 || slot >= summaries.length || range && !matches(slot)) continue;
     const shortened = summaries.slice();
-    shortened[slot] = key === 'summaries' ? stored : { ...summaries[slot], summary: stored };
+    const item = shortened[slot];
+    shortened[slot] = typeof item === 'string' ? stored : key === 'summaries' ?
+      { from: item.from, to: item.to, summary: stored } : { ...item, summary: stored };
     const copy = { ...part, arguments: { ...args, [key]: shortened } };
     if (result === history.visible) result = result.slice();
     result[index] = { ...message, content: message.content.map(item => item === part ? copy : item) };
@@ -351,7 +362,7 @@ function capture(state, config, history, manager, limit, manual = false) {
   const rows = directory(history, plan.spans, config.compress.mode);
   const { ids } = branchView(manager);
   const mapping = plan.spans.map(span => [ids[span.first], digest(state, span, ids, history.source)]);
-  return { ...plan, rows, sizes: rows.map(row => row.length), mapping, manual, labels: [], session: history.session, leaf: history.leaf };
+  return { ...plan, rows, sizes: rows.map(row => row.labels.length), mapping, manual, labels: [], session: history.session, leaf: history.leaf };
 }
 
 const directoryKey = 'pi-spantrail-directory';
@@ -408,15 +419,20 @@ export function cleanPreviewReply(state, message, manager) {
       if (text !== part.text) return { ...part, text };
     } else if (part.type === 'toolCall' && part.name === 'compress' && Array.isArray(part.arguments?.summaries)) {
       const old = part.arguments.summaries;
-      const summaries = old.map(text => typeof text === 'string' ? cleanEcho(text, preview) : text);
-      if (summaries.some((text, i) => text !== old[i])) return { ...part, arguments: { ...part.arguments, summaries } };
+      const summaries = old.map(item => {
+        if (typeof item === 'string') return cleanEcho(item, preview);
+        if (typeof item?.summary !== 'string') return item;
+        const summary = cleanEcho(item.summary, preview);
+        return summary === item.summary ? item : { ...item, summary };
+      });
+      if (summaries.some((item, i) => item !== old[i])) return { ...part, arguments: { ...part.arguments, summaries } };
     }
     return part;
   });
   if (content.some((part, i) => part !== message.content[i])) return { ...message, content };
 }
 
-export function bindProjection(state, manager, result, config, enabled) {
+export function bindProjection(state, manager, result, config, enabled, offer = true) {
   const history = projections.get(state);
   history.leaf = manager.getLeafId();
   history.visible = result.messages;
@@ -428,7 +444,7 @@ export function bindProjection(state, manager, result, config, enabled) {
   const { pending, stamp } = history;
   history.pending = history.stamp = undefined;
   history.enabled = enabled;
-  if (!enabled) return;
+  if (!enabled || !offer) return;
   const last = history.visible.at(-1);
   const triggered = last?.role === 'custom' && last.customType === 'dcp-compress-trigger';
   const probed = pending && history.source.some(message => message.role === 'toolResult' && message.toolName === 'compress' &&
@@ -449,12 +465,16 @@ export function bindProjection(state, manager, result, config, enabled) {
     history.offered = history.source.length - 1;
     const tag = history.stamp = stamp ?? randomBytes(6).toString('hex');
     const header = `[DCP preview ${tag}, not a user request]`;
-    const instructions = `Select finished work in order: ${rows.length} rows, summary or "" to keep. Missing slots stay visible.` +
-      (rows.length === spans.length ? '' : ` For finer control use ${spans.length} slots, one per | separated span.`) +
-      ' Use null to extend a summary over adjacent spans. Unpaired calls do not imply success.' +
-      (triggered ? ' Report the outcome.' : ' Then resume the task and reply.');
-    const lines = rows.map(row => `• ${row.join(' | ')}`);
-    const title = `${header} ${coverage(plan)}. Visible messages (1-based, excluding system):`;
+    const instructions = 'Use this complete directory directly. Submit all finished ranges together in compress({summaries:[{from:1,to:1,summary:"…"}]}). ' +
+      (config.compress.mode === 'message' ? 'Use one span per summary (from = to).' :
+        'Copy inclusive span IDs: one span (from = to), part of a line or several lines per summary. Do not cross a gap.') +
+      ' Omit anything to keep. Unpaired calls do not imply success. ' +
+      (plan.manual ? 'After submitting or skipping, briefly report what was compressed, retained and pending, then end this manual request.' :
+        'After submitting or skipping, resume the original task and reply.');
+    const lines = rows.flatMap(({ start, gap, labels }) => [
+      ...(gap ? ['— gap —'] : []), `• ${labels.length > 1 ? `${start}–${start + labels.length - 1}: ` : ''}${labels.join(' | ')}`,
+    ]);
+    const title = `${header} ${coverage(plan)}. Span IDs in history order:`;
     note = [title, ...lines, instructions].join('\n');
     plan.labels = [note, title, header, instructions, ...lines];
   }
@@ -462,31 +482,43 @@ export function bindProjection(state, manager, result, config, enabled) {
   return spans.length ? 'preview' : 'empty';
 }
 
-function selectionsFor(state, config, history, manager, preview, summaries) {
-  const { ids, messages } = branchView(manager);
-  const current = new Map(candidates(state, config, history).spans.map(span => [ids[span.first], span]));
-  const groups = [];
-  const fine = summaries.includes(null) || summaries.length > preview.sizes.length;
-  const slots = fine ? preview.mapping.map((_, i) => i) : preview.sizes.flatMap((size, i) => Array(size).fill(i));
-  let invalid = 0;
-  let group;
-  for (const [i, slot] of slots.entries()) {
-    const text = summaries[slot];
-    if (text !== null && slots[i - 1] !== slot) {
-      const summary = text && cleanEcho(text, preview).trim();
-      group = summary ? { slot, summary, visibleBytes: 0, visibleCount: 0, consumed: [], unpaired: [] } : undefined;
-      if (group) groups.push(group);
-    }
-    if (!group) continue;
+function previewFor(state, config, history, manager) {
+  return history.preview ?? history.pending?.plan ?? recoverPreview(state, config, history, manager) ?? capture(state, config, history, manager);
+}
+
+export function legacySummaries(values) {
+  return Array.isArray(values) && values.length > 0 && values.every(value => value === null || typeof value === 'string');
+}
+
+function rangesFor(values, sizes) {
+  if (!legacySummaries(values)) return values.map((entry, slot) => ({ ...entry, slot }));
+  const rows = values.length <= sizes.length;
+  const ranges = [];
+  let cursor = 1;
+  for (const [slot, summary] of values.entries()) {
+    const from = cursor;
+    cursor += rows ? sizes[slot] : 1;
+    const previous = ranges.at(-1);
+    if (summary === null && previous?.to === from - 1) previous.to = cursor - 1;
+    else if (summary?.trim()) ranges.push({ from, to: cursor - 1, summary, slot });
+  }
+  return ranges;
+}
+
+export function prepareLegacy(state, config, manager, args) {
+  const history = projections.get(state);
+  const sizes = history?.enabled ? previewFor(state, config, history, manager).sizes : [];
+  const summaries = rangesFor(args.summaries, sizes).map(({ from, to, summary }) => ({ from, to, summary }));
+  return { ...args, summaries };
+}
+
+function resolveRange(range, preview, current, state, history, ids, messages) {
+  const group = { ...range, visibleBytes: 0, visibleCount: 0, consumed: [], unpaired: [] };
+  for (let i = range.from - 1; i < range.to; i++) {
     const [key, hash] = preview.mapping[i];
     const span = current.get(key);
-    if (!span || !hash || group.last !== undefined && (config.compress.mode !== 'range' || group.last + 1 !== span.first) ||
-        hash !== digest(state, span, ids, history.source) || hash !== digest(state, span, ids, messages)) {
-      groups.pop();
-      invalid++;
-      group = undefined;
-      continue;
-    }
+    if (!span || !hash || group.last !== undefined && group.last + 1 !== span.first ||
+        hash !== digest(state, span, ids, history.source) || hash !== digest(state, span, ids, messages)) return;
     group.first ??= span.first;
     group.last = span.last;
     group.visibleBytes += span.bytes;
@@ -494,16 +526,60 @@ function selectionsFor(state, config, history, manager, preview, summaries) {
     group.consumed.push(...span.consumed);
     group.unpaired.push(...span.unpaired);
   }
+  return group;
+}
+
+const interval = ({ from, to }) => from === to ? String(from) : `${from}–${to}`;
+
+function selectionsFor(state, config, history, manager, preview, summaries) {
+  const { ids, messages } = branchView(manager);
+  const current = new Map(candidates(state, config, history).spans.map(span => [ids[span.first], span]));
+  const total = preview.mapping.length;
+  const selected = [];
+  const invalid = [];
+  const stale = [];
+  const ranges = rangesFor(summaries, preview.sizes).filter(range => {
+    const { from, to } = range;
+    range.summary = cleanEcho(range.summary, preview).trim();
+    if (!range.summary) return false;
+    if (Number.isSafeInteger(from) && Number.isSafeInteger(to) && from >= 1 && from <= to && to <= total) return true;
+    invalid.push(range);
+    return false;
+  }).sort((a, b) => a.from - b.from);
+  const kept = [];
+  let cursor = 1;
   const argumentsCopy = summaries.slice();
   let before = 0;
   let after = 0;
-  for (const group of groups) {
+  let covered = 0;
+  for (const [i, range] of ranges.entries()) {
+    const { from, to, slot } = range;
+    if (from > cursor) kept.push({ from: cursor, to: from - 1 });
+    const overlap = from < cursor || ranges[i + 1]?.from <= to;
+    cursor = Math.max(cursor, to + 1);
+    if (overlap || config.compress.mode !== 'range' && from !== to) {
+      invalid.push(range);
+      continue;
+    }
+    const group = resolveRange(range, preview, current, state, history, ids, messages);
+    if (!group) {
+      stale.push(range);
+      continue;
+    }
+    selected.push(group);
+    covered += to - from + 1;
     before += group.visibleBytes;
     after += Buffer.byteLength(historySummary(group.summary));
-    argumentsCopy[group.slot] = stored;
+    argumentsCopy[slot] = typeof summaries[slot] === 'string' ? stored : { ...summaries[slot], summary: stored };
   }
-  const recovery = recoveryCost(history, groups);
-  return { selected: groups, argumentsCopy, before, after, recovery, invalid };
+  if (cursor <= total) kept.push({ from: cursor, to: total });
+  const report = [`${covered}/${total} spans${covered ? ` (${selected.map(interval).join(', ')})` : ''}`,
+    kept.length ? `unselected, kept: ${kept.map(interval).join(', ')}` : 'none unselected',
+    stale.length && `not applied (changed or noncontiguous; needs new selection): ${stale.map(interval).join(', ')}`,
+    invalid.length && `not applied (invalid or overlapping): ${invalid.map(interval).join(', ')}`,
+    preview.manual && 'manual request complete'].filter(Boolean).join('; ');
+  const recovery = recoveryCost(history, selected);
+  return { selected, argumentsCopy, before, after, recovery, report };
 }
 
 export function prepareCompression(state, config, manager, callId, mode, params, approved) {
@@ -511,28 +587,27 @@ export function prepareCompression(state, config, manager, callId, mode, params,
   if (!history?.enabled) return { message: 'No history projection available.' };
   if (history.session !== manager.getSessionId() || state.sessionId !== history.session || mode !== config.compress.mode ||
       !callId || state.toolParameters.has(callId) || history.orphaned.has(callId)) throw new Error(changed);
-  const { summaries } = params;
-  const request = owner(manager, history.leaf, callId, 'compress', params);
-  if (!request) throw new Error(changed);
+  const { request, supplied } = owner(manager, history.leaf, callId, 'compress', params) || {};
+  if (!request || !isDeepStrictEqual(supplied, params) &&
+      !(legacySummaries(supplied.summaries) && isDeepStrictEqual(prepareLegacy(state, config, manager, supplied), params))) throw new Error(changed);
+  const { summaries } = supplied;
   const input = requestInput(request);
   if (!summaries.length) {
     if (state.manualMode) return { message: 'Manual mode uses /dcp:compress.' };
-    const plan = capture(state, config, history, manager);
-    if (!plan.spans.length) return { message: plan.reason, empty: true };
+    const plan = history.stamp && history.preview || capture(state, config, history, manager);
+    if (!plan.spans.length) return { message: `${inputLabel(input)}Preview: 0 spans. ${plan.reason}`, empty: true };
     history.pending = { callId, plan };
     const dcpPreview = coordinates(plan);
     return { message: `${inputLabel(input)}Preview: ${coverage(plan)}.`, details: { dcpPreview } };
   }
-  const preview = approved?.preview ?? history.preview ?? history.pending?.plan ?? recoverPreview(state, config, history, manager) ?? capture(state, config, history, manager);
+  const preview = approved?.preview ?? previewFor(state, config, history, manager);
   if (state.manualMode && !preview.manual) return { message: 'Manual mode uses /dcp:compress.' };
   if (preview.session !== history.session || !manager.getBranch().some(entry => entry.id === preview.leaf)) throw new Error(changed);
-  const { selected, argumentsCopy, before, after, recovery, invalid } = selectionsFor(state, config, history, manager, preview, summaries);
-  if (approved && selected.some(item => !approved.slots.includes(item.slot))) throw new Error(changed);
-  const kept = summaries.filter(value => value === '').length;
-  const skipped = [kept && `${kept} kept`, invalid && `${invalid} changed or noncontiguous group(s) kept`].filter(Boolean).join(', ');
+  const { selected, argumentsCopy, before, after, recovery, report } = selectionsFor(state, config, history, manager, preview, summaries);
+  if (approved && selected.some(item => !approved.ranges.some(range => range.slot === item.slot && range.from === item.from && range.to === item.to))) throw new Error(changed);
+  if (!selected.length) return { message: `${inputLabel(input)}Nothing compressed: ${report}.` };
   const count = selected.reduce((n, item) => n + item.visibleCount, 0);
-  const { netBytes, receipt } = compressionBytes(count, before, after, recovery, argumentsCopy, selected.length, skipped, input);
-  if (!selected.length) return { message: `Nothing compressed: ${skipped || 'no selection'}.` };
+  const { netBytes, receipt } = compressionBytes(count, before, after, recovery, argumentsCopy, selected.length, report, input);
   const single = mode === 'message';
   const ref = index => state.messageIds.byIndex.get(index);
   const entries = selected.map(({ first, last, summary, consumed, visibleBytes, visibleCount }) => ({
@@ -540,7 +615,7 @@ export function prepareCompression(state, config, manager, callId, mode, params,
     summary, consumed: consumed.sort((a, b) => a - b), visibleBytes, visibleCount,
   }));
   return {
-    preview, slots: selected.map(item => item.slot), unpaired: selected.flatMap(item => item.unpaired),
+    preview, ranges: selected.map(({ slot, from, to }) => ({ slot, from, to })), unpaired: selected.flatMap(item => item.unpaired),
     commit() { history.preview = history.pending = history.stamp = undefined; },
     netBytes,
     receipt,

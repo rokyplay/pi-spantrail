@@ -55,7 +55,9 @@ ${indent}}`];
   const selected = mode === "range" ? record?.content : record?.targets;`],
     ['  if (Array.isArray(selected)) {', `  if (Array.isArray(summaries)) {
     const count = summaries.filter(text => typeof text === "string" && text.trim()).length;
-    const label = summaries.length ? count + "/" + summaries.length + " summaries" : "preview";
+    const ranges = summaries.filter(item => Number.isSafeInteger(item?.from) && Number.isSafeInteger(item?.to));
+    const label = !summaries.length ? "preview" : ranges.length ?
+      "spans " + ranges.map(({ from, to }) => from === to ? from : from + "–" + to).join(", ") : count + " summaries";
     line += dcpTheme.fg("muted", " · " + label);
   } else if (Array.isArray(selected)) {`],
     ['    if (!options.expanded) return new TruncatedText(header);', '    if (!options.expanded) return new TruncatedText(Number.isFinite(meta.netBytes) && originalText ? dcpTheme.fg("text", originalText) : header);'],

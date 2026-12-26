@@ -2,19 +2,19 @@
 
 Spantrail (`pi-spantrail`) lets Pi preview the current branch and replace selected history with summaries while keeping the original transcript. It registers `compress`, a policy-gated `recall` and the DCP commands. **Do not load Pi Vault DCP or another provider of these tools alongside it.**
 
-**New in 0.1.7:** Recall can find original user-role text in compressed history even when an older session did not record its input source. Excerpts identify those records separately. A long message or a credential elsewhere in the text no longer hides unrelated matches.
+**New in 0.1.8:** Select history by inclusive span IDs. Submit multiple summaries in one call without counting rows or filling placeholders. The receipt separates compressed, intentionally retained and unapplied ranges. Existing checkpoints are not reinterpreted.
 
 ## Install a prebuilt package
 
-Use stock Pi 1.7.0. Install the prebuilt npm package with `pi install npm:pi-spantrail@0.1.7`, or use the following offline route instead. No build or extra model is needed. Put the [release attachment `pi-spantrail-0.1.7.tar.gz`](https://github.com/rokyplay/pi-spantrail/releases/tag/v0.1.7) and its `.sha256` file together in a permanent directory. Do not use a hosting site's automatic source archive. Verify the checksum against a trusted release record, then run in that directory (Linux):
+Use stock Pi 1.7.0. Install the prebuilt npm package with `pi install npm:pi-spantrail@0.1.8`, or use the following offline route instead. No build or extra model is needed. Put the [release attachment `pi-spantrail-0.1.8.tar.gz`](https://github.com/rokyplay/pi-spantrail/releases/tag/v0.1.8) and its `.sha256` file together in a permanent directory. Do not use a hosting site's automatic source archive. Verify the checksum against a trusted release record, then run in that directory (Linux):
 
 ```sh
-sha256sum -c pi-spantrail-0.1.7.tar.gz.sha256 &&
-tar -xzf pi-spantrail-0.1.7.tar.gz &&
-pi install ./pi-spantrail-0.1.7
+sha256sum -c pi-spantrail-0.1.8.tar.gz.sha256 &&
+tar -xzf pi-spantrail-0.1.8.tar.gz &&
+pi install ./pi-spantrail-0.1.8
 ```
 
-On macOS use `shasum -a 256 -c` instead of `sha256sum -c`. Pi records the local path, so keep the extracted directory in place. Start a new Pi session and use `/dcp:help`. Compression defaults to `allow`; recall and identical-result folding are off. See [Local policy](#local-policy) before using sensitive sessions. To uninstall or before switching versions, run `pi remove ./pi-spantrail-0.1.7` from the same directory. To try it without saving settings, use `pi -e ./pi-spantrail-0.1.7` **instead** of installing.
+On macOS use `shasum -a 256 -c` instead of `sha256sum -c`. Pi records the local path, so keep the extracted directory in place. Start a new Pi session and use `/dcp:help`. Compression defaults to `allow`; recall and identical-result folding are off. See [Local policy](#local-policy) before using sensitive sessions. To uninstall or before switching versions, run `pi remove ./pi-spantrail-0.1.8` from the same directory. To try it without saving settings, use `pi -e ./pi-spantrail-0.1.8` **instead** of installing.
 
 ## Build and load from source
 
@@ -36,7 +36,7 @@ The first command needs the public npm registry unless the locked tarballs for y
 Alternatively, in a separate project with **all matching peers already installed**, install the `.tgz` built from this checkout and pass its directory to Pi. As in Pi's npm installer, `--legacy-peer-deps` skips peer resolution; check the versions yourself before loading:
 
 ```sh
-npm install --offline --ignore-scripts --legacy-peer-deps --no-audit --no-fund /path/to/pi-spantrail-0.1.7.tgz
+npm install --offline --ignore-scripts --legacy-peer-deps --no-audit --no-fund /path/to/pi-spantrail-0.1.8.tgz
 ./node_modules/.bin/pi -e ./node_modules/pi-spantrail
 ```
 
@@ -56,9 +56,11 @@ Spantrail's new work and the combination are licensed under AGPL-3.0-or-later. T
 
 In default range mode, the assistant decides what to summarize and what to keep. User messages, corrections, images, partial replies, edited history, tool results, asynchronous work, notifications, prior compression and recall calls, native summaries and earlier Spantrail summaries are selectable. An assistant message and its parallel tool results form one span. A missing result is marked as unpaired, never fabricated or treated as success. Ambiguous tool IDs are not split across selections. Compression does not confer recall rights. Explicit protection settings, including `turnProtection`, still apply.
 
-Normal requests get no message numbers. By default, the extension can remind the model from 65% of its context window and offer a preview directly at 80%, with per-model overrides. Only the latest successful assistant request's reported `usage.totalTokens` for the same provider and model can trigger these checks. This is the last request's usage, not the current prompt size. Missing, mismatched or invalid usage does not trigger a new reminder. No tail text is added, and `summaryBuffer` is accepted for compatibility but never subtracts summaries. Tool-loop reminders wait for a complete batch and `compress.iterationNudgeThreshold` assistant iterations; use `1` for the first eligible batch. Turn and tool reminders share the `compress.nudgeFrequency` cooldown. Use `compress({summaries: []})` if a directory is needed, or `/dcp:compress` in manual mode. The full directory is appended only to a copy of the last visible message. Each row describes a continuous run by visible positions (excluding system messages), tool names and counts. User inputs have separate rows. Vertical bars separate spans. There are no pages or permanent message labels.
+Normal requests get no message numbers. By default, the extension can remind the model from 65% of its context window and offer a preview directly at 80%, with per-model overrides. Only the latest successful assistant request's reported `usage.totalTokens` for the same provider and model can trigger these checks. This is the last request's usage, not the current prompt size. Missing, mismatched or invalid usage does not trigger a new reminder. No tail text is added, and `summaryBuffer` is accepted for compatibility but never subtracts summaries. Tool-loop reminders wait for a complete batch and `compress.iterationNudgeThreshold` assistant iterations; use `1` for the first eligible batch. Turn and tool reminders share the `compress.nudgeFrequency` cooldown. `/dcp:compress` and automatic previews supply a complete directory. Use it directly. Only if no directory is available, `compress({summaries: []})` requests one outside manual mode. The directory is appended only to a copy of the last visible message. There are no pages or permanent message labels.
 
-Prefer a single submission covering long continuous runs. Use one string per row in order: a summary replaces the row; `""` keeps it. Omitted trailing slots stay visible. A `null` or more slots than rows switches to per-span order. For example, `compress({summaries: ["combined", null, "", "separate"]})` combines the first two adjacent spans, keeps the third and replaces the fourth. Joins can cross row boundaries but cannot bridge a gap. Changed or noncontiguous groups stay visible without invalidating independent selections. After compression or a skip, resume the task and reply. For `/dcp:compress`, report the outcome.
+Each selectable span has one number. For example, `• 2–4: 2 read | 3 ls | 4 reply` gives the endpoints for the whole line and the IDs of its three spans. User inputs have separate lines. Copy inclusive IDs into a single submission, for example `compress({summaries: [{from: 1, to: 3, summary: "Checked inputs and listed files."}, {from: 5, to: 5, summary: "Recorded the correction."}]})`. This summarizes spans 1 through 3 together and span 5 separately, leaving span 4 and everything after 5 untouched. A range can cross lines but not a marked gap. The optional `message` mode requires equal endpoints. Changed, overlapping or noncontiguous ranges stay visible without invalidating independent selections.
+
+For `/dcp:compress`, submit the chosen ranges together or skip, then report what was compressed, retained and pending and finish the manual request. Otherwise resume the original task and reply. The receipt lists covered spans, omitted spans and any ranges that could not be applied. Compatibility for incoming legacy arrays uses row lengths when the array fits the directory’s rows; a continuation never switches units. Historical calls are not executed again.
 
 An explicit preview records entry IDs, fingerprints and row lengths in its tool result details. Command and automatic previews use a non-message `pi-spantrail-directory` entry for the same coordinates. These records contain no copied message text. After a reload, the extension can recover the directory from that branch. Later messages, notifications and tool calls do not extend an existing selection. The transcript and previous checkpoints remain intact.
 

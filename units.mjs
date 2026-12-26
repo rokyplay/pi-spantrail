@@ -1,5 +1,5 @@
 export const stored = '[History: duplicate of saved summary omitted]';
-export const trigger = '/dcp:compress request: summarize selected history and briefly report the result.';
+export const trigger = '/dcp:compress request: use the attached directory directly. If nothing qualifies, report the skip.';
 export function messageBytes(message) {
   const { content } = message;
   if (typeof content === 'string') return Buffer.byteLength(content);
@@ -36,9 +36,9 @@ export function inputLabel(before, after) {
   return `Input: ${before} → ${after} tokens (${change > 0 ? '+' : ''}${change}) · `;
 }
 
-export function compressionBytes(count, before, after, recovery, summaries, size, skipped = '', input) {
+export function compressionBytes(count, before, after, recovery, summaries, size, report, input) {
   const call = Buffer.byteLength('compress') + Buffer.byteLength(JSON.stringify({ summaries }));
-  const receipt = `${inputLabel(input)}Compressed ${count} ${count === 1 ? 'message' : 'messages'} into ${size} ${size === 1 ? 'summary' : 'summaries'}${skipped ? `; ${skipped}` : ''}.`;
+  const receipt = `${inputLabel(input)}Compressed ${count} ${count === 1 ? 'message' : 'messages'} into ${size} ${size === 1 ? 'summary' : 'summaries'}; ${report}.`;
   return { netBytes: before - after - recovery - call - Buffer.byteLength(receipt), receipt };
 }
 
