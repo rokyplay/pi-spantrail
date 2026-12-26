@@ -125,22 +125,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          test "$(git ls-remote --exit-code "https://github.com/$GH_REPO.git" "$GITHUB_REF" "$GITHUB_REF^{}" | awk 'END {print $1}')" = "$GITHUB_SHA"
+          fail() { echo "::error::$*" >&2; exit 1; }
           tag=$GITHUB_REF_NAME
+          commit=$(gh api "repos/$GH_REPO/commits/$GITHUB_REF" --jq .sha) || fail "Could not resolve $GITHUB_REF"
+          [[ $commit == "$GITHUB_SHA" ]] || fail "$tag resolves to $commit, expected $GITHUB_SHA"
           archive=pi-spantrail-${tag#v}.tar.gz
           sha256sum "$archive" | cmp - "$archive.sha256"
           metadata=$RUNNER_TEMP/release.json
-          code=$(curl -sS --retry 3 -o "$metadata" -w '%{http_code}' "https://api.github.com/repos/$GH_REPO/releases/tags/$tag")
+          code=$(curl -sS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -o "$metadata" -w '%{http_code}' \
+            "https://api.github.com/repos/$GH_REPO/releases/tags/$tag") || fail "Could not query release $tag"
           if [[ $code == 404 ]]; then
             gh release create "$tag" --verify-tag --target "$GITHUB_SHA" --title "$tag" --notes "npm: pi-spantrail@${tag#v}" "$archive" "$archive.sha256"
-          else
-            test "$code" = 200
-            jq -e --arg tag "$tag" '.tag_name == $tag and (.draft or .prerelease | not)' "$metadata"
+          elif [[ $code == 200 ]]; then
+            jq -e --arg tag "$tag" '.tag_name == $tag and .draft == false and .prerelease == false and (.assets | type == "array")' \
+              "$metadata" >/dev/null || fail "Expected a published stable release for $tag"
             missing=()
             for file in "$archive" "$archive.sha256"; do
-              if jq -e --arg file "$file" 'any(.assets[]; .name == $file)' "$metadata"; then
-                digest=sha256:$(sha256sum "$file" | cut -d' ' -f1)
-                jq -e --arg file "$file" --arg digest "$digest" 'any(.assets[]; .name == $file and .digest == $digest)' "$metadata"
+              if jq -e --arg file "$file" 'any(.assets[]; .name == $file)' "$metadata" >/dev/null; then
+                gh release download "$tag" --pattern "$file" --output - | cmp "$file" - || fail "Could not verify existing asset $file"
               else
                 missing+=("$file")
               fi
@@ -148,7 +150,6 @@ jobs:
             if (( ${#missing[@]} )); then
               gh release upload "$tag" "${missing[@]}"
             fi
+          else
+            fail "GitHub release lookup for $tag returned HTTP $code"
           fi
-          gh release download "$tag" --pattern "$archive" --pattern "$archive.sha256" --dir "$RUNNER_TEMP/published"
-          cmp "$archive" "$RUNNER_TEMP/published/$archive"
-          cmp "$archive.sha256" "$RUNNER_TEMP/published/$archive.sha256"
